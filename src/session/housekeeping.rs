@@ -37,18 +37,17 @@ impl Session {
         if !matches!(pending.kind, PendingKind::Request(_) | PendingKind::Unsubscribe { .. }) {
             self.expired_subscribes.insert(id);
         }
-        match pending.kind {
+        self.expire_pending_kind(pending.kind, retry, abandoned);
+    }
+
+    fn expire_pending_kind(&mut self, kind: PendingKind, retry: &mut Vec<u64>, abandoned: &mut Vec<u64>) {
+        match kind {
             PendingKind::Request(r) => reply(r, Err(Error::Timeout)),
             PendingKind::StateOnce { responder, .. } => reply(responder, Err(Error::Timeout)),
             PendingKind::Subscribe { sub_id, responder: Some(r) } => {
                 self.remove_subscription(sub_id);
                 reply(r, Err(Error::Timeout));
             }
-            // Retried on this connection rather than by reconnecting, which would
-            // interrupt every other subscription too. Should Home Assistant still
-            // accept the old request, it is unsubscribed (`expired_subscribes`).
-            // The batched state read of the other restored entity subscriptions does not
-            // wait for it: it gets its own once acknowledged.
             PendingKind::Subscribe { sub_id, responder: None } => {
                 self.restoring.remove(&sub_id);
                 retry.push(sub_id);
@@ -57,14 +56,9 @@ impl Session {
                 abandoned.extend(self.remove_subscription(sub_id));
                 reply(r, Err(Error::Timeout));
             }
-            PendingKind::Resync { responder: None, .. } => {}
-            PendingKind::ResyncBatch { sub_ids } => {
-                for sub_id in sub_ids {
-                    self.restored(sub_id);
-                }
-            }
+            PendingKind::ResyncBatch { sub_ids } => sub_ids.into_iter().for_each(|id| self.restored(id)),
             PendingKind::Unsubscribe { responder: Some(r), .. } => reply(r, Err(Error::Timeout)),
-            PendingKind::Unsubscribe { responder: None, .. } => {}
+            PendingKind::Resync { responder: None, .. } | PendingKind::Unsubscribe { responder: None, .. } => {}
         }
     }
 

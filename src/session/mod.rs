@@ -870,4 +870,53 @@ mod tests {
         host.recv(json!({"type": "something_else"}));
         assert!(matches!(host.session.take_connect_error(), Some(Error::Protocol(_))));
     }
+
+    #[test]
+    fn resync_errors_and_malformed_connected_frames_are_handled() {
+        let mut host = Host::new();
+        host.connect();
+        // Malformed JSON, missing id, unknown message type are ignored without disconnecting.
+        host.session.on_frame(host.now, "not-json");
+        host.recv(json!({"type": "result"}));
+        host.recv(json!({"id": 99, "type": "unknown_kind"}));
+        assert!(host.session.is_connected());
+
+        // StateOnce rejected by HA
+        let mut state_req = host.session.get_state(host.now, "light.kitchen");
+        let sent = host.sent();
+        let id = sent[0]["id"].as_u64().unwrap();
+        host.recv(json!({"id": id, "type": "result", "success": false, "error": {"code": "unknown_error", "message": "boom"}}));
+        assert!(matches!(state_req.poll(), Some(Err(Error::Ha { .. }))));
+
+        // Initial Resync rejected by HA still confirms subscription (with unknown baseline)
+        let mut sub_req = host.session.subscribe(host.now, Source::entity("light.kitchen"));
+        let sent = host.sent();
+        let sub_msg_id = sent[0]["id"].as_u64().unwrap();
+        host.result(sub_msg_id, Value::Null);
+        let sent = host.sent();
+        let resync_id = sent[0]["id"].as_u64().unwrap();
+        host.recv(json!({"id": resync_id, "type": "result", "success": false, "error": {"code": "unknown_error", "message": "fail"}}));
+        let mut events = sub_req.poll().unwrap().unwrap();
+
+        // ResyncBatch rejected by HA after reconnect still delivers Restored
+        host.session.on_disconnected(host.now, "drop");
+        assert_eq!(events.drain().map(describe).collect::<Vec<_>>(), ["Interrupted"]);
+        host.now += Duration::from_secs(2);
+        host.connect();
+        let sent = host.sent();
+        let resub_id = sent[0]["id"].as_u64().unwrap();
+        host.result(resub_id, Value::Null);
+        let sent = host.sent();
+        let batch_id = sent[0]["id"].as_u64().unwrap();
+        host.recv(json!({"id": batch_id, "type": "result", "success": false, "error": {"code": "unknown_error", "message": "batch fail"}}));
+        assert_eq!(events.drain().map(describe).collect::<Vec<_>>(), ["Restored"]);
+
+        // Disconnect while StateOnce and Unsubscribe are in flight
+        let mut inflight_state = host.session.get_state(host.now, "light.kitchen");
+        let mut inflight_unsub = host.session.unsubscribe(host.now, events.subscription()).unwrap();
+        host.sent();
+        host.session.on_disconnected(host.now, "drop2");
+        assert!(matches!(inflight_state.poll(), Some(Err(Error::ConnectionLost))));
+        assert!(matches!(inflight_unsub.poll(), Some(Ok(()))));
+    }
 }

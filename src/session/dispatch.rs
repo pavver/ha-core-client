@@ -180,12 +180,14 @@ impl Session {
                 self.handle_subscribe_result(now, id, sub_id, responder, pending.deadline, outcome);
             }
             // Acknowledged; the state arrives as the first event.
-            kind @ (PendingKind::StateOnce { .. } | PendingKind::Resync { .. } | PendingKind::ResyncBatch { .. })
-                if outcome.is_ok() =>
-            {
-                self.pending.insert(id, Pending { kind, deadline: pending.deadline });
+            kind @ (PendingKind::StateOnce { .. } | PendingKind::Resync { .. } | PendingKind::ResyncBatch { .. }) => {
+                match outcome {
+                    Ok(_) => {
+                        self.pending.insert(id, Pending { kind, deadline: pending.deadline });
+                    }
+                    Err(e) => self.handle_resync_error(now, kind, e),
+                }
             }
-            kind => self.handle_resync_error(now, kind, outcome.err()),
         }
     }
 
@@ -244,25 +246,17 @@ impl Session {
         }
     }
 
-    fn handle_resync_error(&mut self, now: Instant, kind: PendingKind, err: Option<Error>) {
+    fn handle_resync_error(&mut self, now: Instant, kind: PendingKind, err: Error) {
         match kind {
-            PendingKind::StateOnce { responder, .. } => {
-                if let Some(e) = err {
-                    reply(responder, Err(e));
-                }
-            }
+            PendingKind::StateOnce { responder, .. } => reply(responder, Err(err)),
             PendingKind::Resync { sub_id, responder } => {
-                if let Some(e) = err {
-                    log::warn!("Could not read the state of subscription {sub_id}: {e}");
-                }
+                log::warn!("Could not read the state of subscription {sub_id}: {err}");
                 if let Some(ha_id) = self.resync_failed(sub_id, false, responder) {
                     self.unsubscribe_orphan(now, ha_id);
                 }
             }
             PendingKind::ResyncBatch { sub_ids } => {
-                if let Some(e) = err {
-                    log::warn!("Could not read the state of the restored entity subscriptions: {e}");
-                }
+                log::warn!("Could not read the state of the restored entity subscriptions: {err}");
                 for sub_id in sub_ids {
                     self.restored(sub_id);
                 }
@@ -358,44 +352,42 @@ impl Session {
     /// Handles an event belonging to an in-flight pending request. Returns `Some(payload)`
     /// when the event is not consumed by a pending entry and should be routed normally.
     fn handle_pending_event(&mut self, now: Instant, id: u64, payload: Value) -> Option<Value> {
-        match self.pending.get(&id).map(|p| &p.kind) {
-            Some(PendingKind::StateOnce { .. }) => {
-                if let Some(Pending { kind: PendingKind::StateOnce { entity_id, responder }, .. }) =
-                    self.pending.remove(&id)
-                {
-                    reply(responder, decode_state_once(&payload, &entity_id));
-                    self.unsubscribe_orphan(now, id);
-                }
-                None
+        if let Some(Pending { kind: PendingKind::Subscribe { sub_id, .. }, .. }) = self.pending.get(&id) {
+            if let Some(entry) = self.subs.get_mut(sub_id) {
+                let event = entry.kind.convert(payload);
+                entry.early.push(event);
             }
-            Some(PendingKind::Resync { .. }) => {
-                if let Some(Pending { kind: PendingKind::Resync { sub_id, responder }, .. }) = self.pending.remove(&id)
-                {
-                    if let Some(dropped) = self.apply_resync(sub_id, false, responder, &payload) {
-                        self.unsubscribe_orphan(now, dropped);
-                    }
-                    self.unsubscribe_orphan(now, id);
-                }
-                None
-            }
-            Some(PendingKind::ResyncBatch { .. }) => {
-                if let Some(Pending { kind: PendingKind::ResyncBatch { sub_ids }, .. }) = self.pending.remove(&id) {
-                    for sub_id in sub_ids {
-                        self.apply_resync(sub_id, true, None, &payload);
-                    }
-                    self.unsubscribe_orphan(now, id);
-                }
-                None
-            }
-            Some(&PendingKind::Subscribe { sub_id, .. }) => {
-                if let Some(entry) = self.subs.get_mut(&sub_id) {
-                    let event = entry.kind.convert(payload);
-                    entry.early.push(event);
-                }
-                None
-            }
-            _ => Some(payload),
+            return None;
         }
+        if !matches!(
+            self.pending.get(&id).map(|p| &p.kind),
+            Some(PendingKind::StateOnce { .. } | PendingKind::Resync { .. } | PendingKind::ResyncBatch { .. })
+        ) {
+            return Some(payload);
+        }
+        let Some(pending) = self.pending.remove(&id) else { return Some(payload) };
+        self.apply_pending_event(now, id, pending.kind, payload);
+        None
+    }
+
+    fn apply_pending_event(&mut self, now: Instant, id: u64, kind: PendingKind, payload: Value) {
+        match kind {
+            PendingKind::StateOnce { entity_id, responder } => {
+                reply(responder, decode_state_once(&payload, &entity_id));
+            }
+            PendingKind::Resync { sub_id, responder } => {
+                if let Some(dropped) = self.apply_resync(sub_id, false, responder, &payload) {
+                    self.unsubscribe_orphan(now, dropped);
+                }
+            }
+            PendingKind::ResyncBatch { sub_ids } => {
+                for sub_id in sub_ids {
+                    self.apply_resync(sub_id, true, None, &payload);
+                }
+            }
+            _ => return,
+        }
+        self.unsubscribe_orphan(now, id);
     }
 
     fn route_subscription_event(&mut self, now: Instant, id: u64, payload: Value) {
