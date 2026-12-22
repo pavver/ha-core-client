@@ -150,16 +150,7 @@ impl Session {
             return;
         };
         match msg.msg_type.as_str() {
-            "result" => {
-                let outcome = if msg.success == Some(true) {
-                    Ok(msg.result.unwrap_or_else(null_result))
-                } else {
-                    Err(msg.error.map(Error::from).unwrap_or_else(|| {
-                        Error::Protocol("request failed without an error message".into())
-                    }))
-                };
-                self.handle_result(now, id, outcome)
-            }
+            "result" => self.handle_result(now, id, decode_result_outcome(msg)),
             "event" => self.handle_event(now, id, msg.event.unwrap_or(Value::Null)),
             "pong" => {
                 if self.ping.is_some_and(|(ping_id, _)| ping_id == id) {
@@ -178,54 +169,90 @@ impl Session {
 
     fn process_result(&mut self, now: Instant, id: u64, outcome: Result<Box<RawValue>>) {
         let Some(pending) = self.pending.remove(&id) else {
-            if self.expired_subscribes.remove(&id) && outcome.is_ok() && !self.orphans.contains(&id) {
-                log::debug!("Late acknowledgement of expired subscription request {id}; unsubscribing");
-                return self.unsubscribe_orphan(now, id);
-            }
-            log::debug!("Result for unknown or expired request id {id}");
-            return;
+            return self.handle_unknown_result(now, id, outcome.is_ok());
         };
         match pending.kind {
             PendingKind::Request(r) => reply(r, outcome),
             PendingKind::Unsubscribe { ha_id, responder } => {
-                // Home Assistant sends nothing more for it after this answer.
-                self.orphans.remove(&ha_id);
-                match (responder, outcome) {
-                    (Some(r), outcome) => reply(r, outcome.map(|_| Value::Null)),
-                    (None, Err(e)) => log::debug!("Unsubscribing {ha_id} failed: {e}"),
-                    (None, Ok(_)) => {}
-                }
+                self.handle_unsubscribe_result(ha_id, responder, outcome);
             }
-            PendingKind::Subscribe { sub_id, responder } => match outcome {
-                Ok(_) => self.subscription_acknowledged(now, id, sub_id, responder, pending.deadline),
-                Err(e) => match responder {
-                    Some(r) => {
-                        self.remove_subscription(sub_id);
-                        reply(r, Err(e));
-                    }
-                    None => {
-                        log::error!("Home Assistant rejected re-subscription {sub_id}: {e}. Dropping it.");
-                        let (code, message) = match e {
-                            Error::Ha { code, message, .. } => (code, message),
-                            other => (HaErrorCode::UnknownError, other.to_string()),
-                        };
-                        self.close_subscription(sub_id, SubscriptionStatus::Rejected { code, message });
-                    }
-                },
-            },
+            PendingKind::Subscribe { sub_id, responder } => {
+                self.handle_subscribe_result(now, id, sub_id, responder, pending.deadline, outcome);
+            }
             // Acknowledged; the state arrives as the first event.
             kind @ (PendingKind::StateOnce { .. } | PendingKind::Resync { .. } | PendingKind::ResyncBatch { .. })
                 if outcome.is_ok() =>
             {
                 self.pending.insert(id, Pending { kind, deadline: pending.deadline });
             }
+            kind => self.handle_resync_error(now, kind, outcome.err()),
+        }
+    }
+
+    fn handle_unknown_result(&mut self, now: Instant, id: u64, succeeded: bool) {
+        if self.expired_subscribes.remove(&id) && succeeded && !self.orphans.contains(&id) {
+            log::debug!("Late acknowledgement of expired subscription request {id}; unsubscribing");
+            return self.unsubscribe_orphan(now, id);
+        }
+        log::debug!("Result for unknown or expired request id {id}");
+    }
+
+    fn handle_unsubscribe_result(
+        &mut self,
+        ha_id: u64,
+        responder: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+        outcome: Result<Box<RawValue>>,
+    ) {
+        // Home Assistant sends nothing more for it after this answer.
+        self.orphans.remove(&ha_id);
+        match (responder, outcome) {
+            (Some(r), outcome) => reply(r, outcome.map(|_| Value::Null)),
+            (None, Err(e)) => log::debug!("Unsubscribing {ha_id} failed: {e}"),
+            (None, Ok(_)) => {}
+        }
+    }
+
+    fn handle_subscribe_result(
+        &mut self,
+        now: Instant,
+        id: u64,
+        sub_id: u64,
+        responder: Option<SubscribeResponder>,
+        deadline: Instant,
+        outcome: Result<Box<RawValue>>,
+    ) {
+        match outcome {
+            Ok(_) => self.subscription_acknowledged(now, id, sub_id, responder, deadline),
+            Err(e) => self.subscription_rejected(sub_id, responder, e),
+        }
+    }
+
+    fn subscription_rejected(&mut self, sub_id: u64, responder: Option<SubscribeResponder>, err: Error) {
+        match responder {
+            Some(r) => {
+                self.remove_subscription(sub_id);
+                reply(r, Err(err));
+            }
+            None => {
+                log::error!("Home Assistant rejected re-subscription {sub_id}: {err}. Dropping it.");
+                let (code, message) = match err {
+                    Error::Ha { code, message, .. } => (code, message),
+                    other => (HaErrorCode::UnknownError, other.to_string()),
+                };
+                self.close_subscription(sub_id, SubscriptionStatus::Rejected { code, message });
+            }
+        }
+    }
+
+    fn handle_resync_error(&mut self, now: Instant, kind: PendingKind, err: Option<Error>) {
+        match kind {
             PendingKind::StateOnce { responder, .. } => {
-                if let Err(e) = outcome {
+                if let Some(e) = err {
                     reply(responder, Err(e));
                 }
             }
             PendingKind::Resync { sub_id, responder } => {
-                if let Err(e) = outcome {
+                if let Some(e) = err {
                     log::warn!("Could not read the state of subscription {sub_id}: {e}");
                 }
                 if let Some(ha_id) = self.resync_failed(sub_id, false, responder) {
@@ -233,13 +260,14 @@ impl Session {
                 }
             }
             PendingKind::ResyncBatch { sub_ids } => {
-                if let Err(e) = outcome {
+                if let Some(e) = err {
                     log::warn!("Could not read the state of the restored entity subscriptions: {e}");
                 }
                 for sub_id in sub_ids {
                     self.restored(sub_id);
                 }
             }
+            _ => {}
         }
     }
 
@@ -297,67 +325,80 @@ impl Session {
                 let kind = PendingKind::Resync { sub_id, responder };
                 self.send_until(request, kind, deadline);
             }
-            None => {
-                if let Some(ha_id) = responder.and_then(|r| self.confirm(sub_id, r)) {
-                    self.unsubscribe_orphan(now, ha_id);
-                }
-                if restoring {
-                    self.restored(sub_id);
-                }
-                if let Some(entry) = self.subs.get_mut(&sub_id) {
-                    for event in std::mem::take(&mut entry.early) {
-                        entry.events.push(event);
-                    }
-                }
+            None => self.finish_non_entity_subscribe(now, sub_id, restoring, responder),
+        }
+    }
+
+    fn finish_non_entity_subscribe(
+        &mut self,
+        now: Instant,
+        sub_id: u64,
+        restoring: bool,
+        responder: Option<SubscribeResponder>,
+    ) {
+        if let Some(ha_id) = responder.and_then(|r| self.confirm(sub_id, r)) {
+            self.unsubscribe_orphan(now, ha_id);
+        }
+        if restoring {
+            self.restored(sub_id);
+        }
+        if let Some(entry) = self.subs.get_mut(&sub_id) {
+            for event in std::mem::take(&mut entry.early) {
+                entry.events.push(event);
             }
         }
     }
 
     fn handle_event(&mut self, now: Instant, id: u64, payload: Value) {
+        if let Some(payload) = self.handle_pending_event(now, id, payload) {
+            self.route_subscription_event(now, id, payload);
+        }
+    }
+
+    /// Handles an event belonging to an in-flight pending request. Returns `Some(payload)`
+    /// when the event is not consumed by a pending entry and should be routed normally.
+    fn handle_pending_event(&mut self, now: Instant, id: u64, payload: Value) -> Option<Value> {
         match self.pending.get(&id).map(|p| &p.kind) {
             Some(PendingKind::StateOnce { .. }) => {
-                let Some(Pending { kind: PendingKind::StateOnce { entity_id, responder }, .. }) =
+                if let Some(Pending { kind: PendingKind::StateOnce { entity_id, responder }, .. }) =
                     self.pending.remove(&id)
-                else {
-                    unreachable!()
-                };
-                let state = match read_compressed(&payload, &entity_id) {
-                    Ok(Some(state)) => Ok(state),
-                    Ok(None) => Err(Error::ha(HaErrorCode::NotFound, format!("Entity '{entity_id}' not found"))),
-                    Err(e) => Err(Error::from(e)),
-                };
-                reply(responder, state);
-                return self.unsubscribe_orphan(now, id);
+                {
+                    reply(responder, decode_state_once(&payload, &entity_id));
+                    self.unsubscribe_orphan(now, id);
+                }
+                None
             }
             Some(PendingKind::Resync { .. }) => {
-                let Some(Pending { kind: PendingKind::Resync { sub_id, responder }, .. }) = self.pending.remove(&id)
-                else {
-                    unreachable!()
-                };
-                if let Some(dropped) = self.apply_resync(sub_id, false, responder, &payload) {
-                    self.unsubscribe_orphan(now, dropped);
+                if let Some(Pending { kind: PendingKind::Resync { sub_id, responder }, .. }) = self.pending.remove(&id)
+                {
+                    if let Some(dropped) = self.apply_resync(sub_id, false, responder, &payload) {
+                        self.unsubscribe_orphan(now, dropped);
+                    }
+                    self.unsubscribe_orphan(now, id);
                 }
-                return self.unsubscribe_orphan(now, id);
+                None
             }
             Some(PendingKind::ResyncBatch { .. }) => {
-                let Some(Pending { kind: PendingKind::ResyncBatch { sub_ids }, .. }) = self.pending.remove(&id) else {
-                    unreachable!()
-                };
-                for sub_id in sub_ids {
-                    self.apply_resync(sub_id, true, None, &payload);
+                if let Some(Pending { kind: PendingKind::ResyncBatch { sub_ids }, .. }) = self.pending.remove(&id) {
+                    for sub_id in sub_ids {
+                        self.apply_resync(sub_id, true, None, &payload);
+                    }
+                    self.unsubscribe_orphan(now, id);
                 }
-                return self.unsubscribe_orphan(now, id);
+                None
             }
             Some(&PendingKind::Subscribe { sub_id, .. }) => {
                 if let Some(entry) = self.subs.get_mut(&sub_id) {
                     let event = entry.kind.convert(payload);
                     entry.early.push(event);
                 }
-                return;
+                None
             }
-            _ => {}
+            _ => Some(payload),
         }
+    }
 
+    fn route_subscription_event(&mut self, now: Instant, id: u64, payload: Value) {
         let Some(sub_id) = self.routes.get(&id).copied() else {
             // E.g. a subscription whose request timed out but which Home Assistant
             // created anyway. Cancel it once so it stops sending events.
@@ -419,78 +460,23 @@ impl Session {
         }
         None
     }
+}
 
-    /// Expires timed-out requests and checks the connection with `ping`.
-    pub(super) fn housekeeping(&mut self, now: Instant) {
-        let expired: Vec<u64> = self.pending.iter().filter(|(_, p)| p.deadline <= now).map(|(id, _)| *id).collect();
-        let mut retry = Vec::new();
-        let mut abandoned = Vec::new();
-        for id in expired {
-            let Some(pending) = self.pending.remove(&id) else { continue };
-            if !matches!(pending.kind, PendingKind::Request(_) | PendingKind::Unsubscribe { .. }) {
-                self.expired_subscribes.insert(id);
-            }
-            match pending.kind {
-                PendingKind::Request(r) => reply(r, Err(Error::Timeout)),
-                PendingKind::StateOnce { responder, .. } => reply(responder, Err(Error::Timeout)),
-                PendingKind::Subscribe { sub_id, responder: Some(r) } => {
-                    self.remove_subscription(sub_id);
-                    reply(r, Err(Error::Timeout));
-                }
-                // Retried on this connection rather than by reconnecting, which would
-                // interrupt every other subscription too. Should Home Assistant still
-                // accept the old request, it is unsubscribed (`expired_subscribes`).
-                // The batched state read of the other restored entity subscriptions does not
-                // wait for it: it gets its own once acknowledged.
-                PendingKind::Subscribe { sub_id, responder: None } => {
-                    self.restoring.remove(&sub_id);
-                    retry.push(sub_id);
-                }
-                PendingKind::Resync { sub_id, responder: Some(r), .. } => {
-                    abandoned.extend(self.remove_subscription(sub_id));
-                    reply(r, Err(Error::Timeout));
-                }
-                PendingKind::Resync { responder: None, .. } => {}
-                PendingKind::ResyncBatch { sub_ids } => {
-                    for sub_id in sub_ids {
-                        self.restored(sub_id);
-                    }
-                }
-                PendingKind::Unsubscribe { responder, .. } => {
-                    if let Some(r) = responder {
-                        reply(r, Err(Error::Timeout));
-                    }
-                }
-            }
-        }
-        for ha_id in abandoned {
-            self.unsubscribe_orphan(now, ha_id);
-        }
-        // A removed subscription may have been the last one the batched read waited for.
-        self.send_restore_read(now);
-        for sub_id in retry {
-            let Some(entry) = self.subs.get_mut(&sub_id) else { continue };
-            log::warn!("Home Assistant did not confirm restored subscription {sub_id} in time; retrying");
-            entry.early.clear();
-            let request = entry.request.clone();
-            self.send(now, request, PendingKind::Subscribe { sub_id, responder: None });
-        }
-
-        let config = &self.config;
-        let last_rx = self.last_rx.unwrap_or(now);
-        match self.ping {
-            Some((_, sent)) if now.duration_since(sent) >= config.pong_timeout => {
-                let reason = format!("no pong within {:?}", config.pong_timeout);
-                self.connection_ended(now, &reason, true);
-            }
-            None if now.duration_since(last_rx) >= config.ping_interval => {
-                let id = self.next_msg_id;
-                self.next_msg_id += 1;
-                self.ping = Some((id, now));
-                self.send_raw(id, protocol::ping());
-            }
-            _ => {}
-        }
+fn decode_result_outcome(msg: Incoming) -> Result<Box<RawValue>> {
+    if msg.success == Some(true) {
+        Ok(msg.result.unwrap_or_else(null_result))
+    } else {
+        Err(msg
+            .error
+            .map(Error::from)
+            .unwrap_or_else(|| Error::Protocol("request failed without an error message".into())))
     }
+}
 
+fn decode_state_once(payload: &Value, entity_id: &str) -> Result<crate::events::State> {
+    match read_compressed(payload, entity_id) {
+        Ok(Some(state)) => Ok(state),
+        Ok(None) => Err(Error::ha(HaErrorCode::NotFound, format!("Entity '{entity_id}' not found"))),
+        Err(e) => Err(Error::from(e)),
+    }
 }

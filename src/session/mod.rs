@@ -63,6 +63,7 @@
 mod commands;
 mod dispatch;
 mod helpers;
+mod housekeeping;
 mod types;
 
 #[cfg(feature = "runtime")]
@@ -367,41 +368,47 @@ impl Session {
         };
         let Phase::Handshake { stage, .. } = &self.phase else { return };
         match stage {
-            HandshakeStage::AwaitAuthRequired => {
-                if msg.msg_type != "auth_required" {
-                    let error = Error::Protocol(format!("expected 'auth_required', got '{}'", msg.msg_type));
-                    return self.handshake_failed(now, error);
+            HandshakeStage::AwaitAuthRequired => self.handle_auth_required(now, &msg),
+            HandshakeStage::AwaitAuthOk => self.handle_auth_response(now, msg),
+        }
+    }
+
+    fn handle_auth_required(&mut self, now: Instant, msg: &Incoming) {
+        if msg.msg_type != "auth_required" {
+            let error = Error::Protocol(format!("expected 'auth_required', got '{}'", msg.msg_type));
+            return self.handshake_failed(now, error);
+        }
+        // The token is never logged.
+        self.outbox.push_back(protocol::auth(&self.config.token));
+        if let Phase::Handshake { stage, .. } = &mut self.phase {
+            *stage = HandshakeStage::AwaitAuthOk;
+        }
+    }
+
+    fn handle_auth_response(&mut self, now: Instant, msg: Incoming) {
+        match msg.msg_type.as_str() {
+            "auth_ok" => {
+                log::info!("Connected and authenticated to Home Assistant");
+                if let Some(version) = msg.ha_version.as_deref().filter(|v| !is_supported(v)) {
+                    log::warn!(
+                        "Home Assistant {version} is older than {}.{}; trigger subscriptions will be rejected.",
+                        MIN_HA_VERSION.0, MIN_HA_VERSION.1
+                    );
                 }
-                // The token is never logged.
-                self.outbox.push_back(protocol::auth(&self.config.token));
-                if let Phase::Handshake { stage, .. } = &mut self.phase {
-                    *stage = HandshakeStage::AwaitAuthOk;
-                }
+                self.start_session(now);
             }
-            HandshakeStage::AwaitAuthOk => match msg.msg_type.as_str() {
-                "auth_ok" => {
-                    log::info!("Connected and authenticated to Home Assistant");
-                    if let Some(version) = msg.ha_version.as_deref().filter(|v| !is_supported(v)) {
-                        log::warn!(
-                            "Home Assistant {version} is older than {}.{}; trigger subscriptions will be rejected.",
-                            MIN_HA_VERSION.0, MIN_HA_VERSION.1
-                        );
-                    }
-                    self.start_session(now);
-                }
-                "auth_invalid" => {
-                    let message = msg.message.unwrap_or_else(|| "invalid access token".into());
-                    // Retrying a rejected token only risks an IP ban.
-                    log::error!("Home Assistant rejected the access token: {message}. Giving up.");
-                    self.connect_error = Some(Error::Auth(message.clone()));
-                    self.actions.push_back(Action::Close);
-                    self.finish(ConnectionState::AuthFailed(message));
-                }
-                other => {
-                    let error = Error::Protocol(format!("expected 'auth_ok' or 'auth_invalid', got '{other}'"));
-                    self.handshake_failed(now, error);
-                }
-            },
+            "auth_invalid" => {
+                let message = msg.message.unwrap_or_else(|| "invalid access token".into());
+                // Retrying a rejected token only risks an IP ban.
+                log::error!("Home Assistant rejected the access token: {message}. Giving up.");
+                self.connect_error = Some(Error::Auth(message.clone()));
+                self.actions.push_back(Action::Close);
+                self.finish(ConnectionState::AuthFailed(message));
+            }
+            other => {
+                let error = Error::Protocol(format!("expected 'auth_ok' or 'auth_invalid', got '{other}'"));
+                self.handshake_failed(now, error);
+            }
         }
     }
 
@@ -422,29 +429,9 @@ impl Session {
     /// `interrupt` is false for a deliberate stop: requests then fail with `Stopped`
     /// and subscriptions get `Closed` (in `finish`) instead of `Interrupted`.
     fn end_session(&mut self, interrupt: bool) {
-        let error = || if interrupt { Error::ConnectionLost } else { Error::Stopped };
         let pending: Vec<Pending> = self.pending.drain().map(|(_, p)| p).collect();
         for pending in pending {
-            match pending.kind {
-                PendingKind::Request(r) => drop(r.send(Err(error()))),
-                PendingKind::StateOnce { responder, .. } => drop(responder.send(Err(error()))),
-                PendingKind::Subscribe { sub_id, responder: Some(r) }
-                | PendingKind::Resync { sub_id, responder: Some(r), .. } => {
-                    if interrupt {
-                        // As if it had been made while disconnected: restored on the next connection.
-                        self.confirm(sub_id, r);
-                    } else {
-                        self.remove_subscription(sub_id);
-                        reply(r, Err(Error::Stopped));
-                    }
-                }
-                // The server-side subscription ended with the connection.
-                PendingKind::Unsubscribe { responder: Some(r), .. } => drop(r.send(Ok(Value::Null))),
-                PendingKind::Subscribe { responder: None, .. }
-                | PendingKind::Resync { .. }
-                | PendingKind::ResyncBatch { .. }
-                | PendingKind::Unsubscribe { .. } => {}
-            }
+            self.fail_pending_on_disconnect(pending, interrupt);
         }
         self.routes.clear();
         self.orphans.clear();
@@ -452,7 +439,34 @@ impl Session {
         self.restoring.clear();
         self.restore_acked.clear();
         self.ping = None;
+        self.reset_subs_on_disconnect(interrupt);
+    }
 
+    fn fail_pending_on_disconnect(&mut self, pending: Pending, interrupt: bool) {
+        let error = || if interrupt { Error::ConnectionLost } else { Error::Stopped };
+        match pending.kind {
+            PendingKind::Request(r) => reply(r, Err(error())),
+            PendingKind::StateOnce { responder, .. } => reply(responder, Err(error())),
+            PendingKind::Subscribe { sub_id, responder: Some(r) }
+            | PendingKind::Resync { sub_id, responder: Some(r), .. } => {
+                if interrupt {
+                    // As if it had been made while disconnected: restored on the next connection.
+                    self.confirm(sub_id, r);
+                } else {
+                    self.remove_subscription(sub_id);
+                    reply(r, Err(Error::Stopped));
+                }
+            }
+            // The server-side subscription ended with the connection.
+            PendingKind::Unsubscribe { responder: Some(r), .. } => reply(r, Ok(Value::Null)),
+            PendingKind::Subscribe { responder: None, .. }
+            | PendingKind::Resync { .. }
+            | PendingKind::ResyncBatch { .. }
+            | PendingKind::Unsubscribe { .. } => {}
+        }
+    }
+
+    fn reset_subs_on_disconnect(&mut self, interrupt: bool) {
         for entry in self.subs.values_mut() {
             entry.ha_id = None;
             // The next re-read reports everything that changed since `last_state`.
@@ -802,5 +816,58 @@ mod tests {
         assert!(!is_supported("2024.9.3"));
         assert!(!is_supported("2023.12.1"));
         assert!(is_supported("dev"));
+    }
+
+    #[test]
+    fn next_wakeup_covers_every_phase() {
+        let config = ClientConfig::for_session("TOKEN").request_timeout(Duration::from_secs(5));
+        let mut host = Host { session: Session::new(config), now: Instant::now() };
+        // Initial Disconnected(connect_at: None)
+        assert_eq!(host.session.next_wakeup(), None);
+        // Connecting deadline
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+        assert_eq!(host.session.next_wakeup(), Some(host.now + Duration::from_secs(10)));
+        // Handshake deadline
+        host.session.on_connected(host.now);
+        assert_eq!(host.session.next_wakeup(), Some(host.now + Duration::from_secs(10)));
+        // Connected: ping interval wakeup
+        host.recv(json!({"type": "auth_required"}));
+        host.sent();
+        host.recv(json!({"type": "auth_ok"}));
+        assert_eq!(host.session.next_wakeup(), Some(host.now + Duration::from_secs(30)));
+        // Connected with pending request (shorter deadline than ping)
+        let _req = host.session.get_states(host.now);
+        assert_eq!(host.session.next_wakeup(), Some(host.now + Duration::from_secs(5)));
+        // Connected with active ping (pong timeout)
+        host.result(1, json!([]));
+        host.advance(Duration::from_secs(30));
+        assert_eq!(host.session.next_wakeup(), Some(host.now + Duration::from_secs(10)));
+        // Terminal: no wakeup
+        host.session.stop(host.now);
+        assert_eq!(host.session.next_wakeup(), None);
+    }
+
+    #[test]
+    fn handshake_rejects_bad_json_and_unexpected_frames() {
+        let mut host = Host::new();
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+        host.session.on_connected(host.now);
+        host.session.on_frame(host.now, "not-json");
+        assert!(matches!(host.session.take_connect_error(), Some(Error::Protocol(_))));
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Close));
+
+        let mut host = Host::new();
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+        host.session.on_connected(host.now);
+        host.recv(json!({"type": "unexpected"}));
+        assert!(matches!(host.session.take_connect_error(), Some(Error::Protocol(_))));
+
+        let mut host = Host::new();
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+        host.session.on_connected(host.now);
+        host.recv(json!({"type": "auth_required"}));
+        host.sent();
+        host.recv(json!({"type": "something_else"}));
+        assert!(matches!(host.session.take_connect_error(), Some(Error::Protocol(_))));
     }
 }
