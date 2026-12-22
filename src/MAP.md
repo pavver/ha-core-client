@@ -15,7 +15,7 @@ Owns the sans-IO protocol state machine, Tokio WebSocket client/runner, typed st
 - `stream.rs` - `EventStream<T>` adapter exposing subscriptions as async streams
 - `subscription.rs` - `Subscription` handles, drop guards, callback types, and internal runner commands
 - `target.rs` - `Target` selector for entities, devices, areas, and labels
-- `triggers.rs` - typed Home Assistant trigger builders and duration serialization
+- `triggers/` - typed Home Assistant trigger builders and duration serialization
 - `context_helpers/` - domain-specific `HAClient` service-call helper methods
 - `events/` - typed events, states, context, service calls, and entity attribute sets
 - `state/` - typed Home Assistant domain state enums, device classes, and string-enum macros
