@@ -10,7 +10,7 @@ Owns the sans-IO protocol state machine, Tokio WebSocket client/runner, typed st
 - `protocol.rs` - Home Assistant WebSocket wire-format message encoding and decoding
 - `queue.rs` - per-subscription bounded queue with state merging and lag tracking
 - `runner.rs` - Tokio WebSocket transport actor and per-subscription callback workers
-- `session.rs` - sans-IO protocol state machine (handshake, subscriptions, pending requests, resync, backoff)
+- `session/` - sans-IO protocol state machine (handshake, subscriptions, pending requests, resync, backoff)
 - `source.rs` - typed `Source<T>` subscription definitions and event conversion
 - `stream.rs` - `EventStream<T>` adapter exposing subscriptions as async streams
 - `subscription.rs` - `Subscription` handles, drop guards, callback types, and internal runner commands
