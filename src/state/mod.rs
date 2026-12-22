@@ -321,4 +321,11 @@ mod tests {
         assert_eq!(HaState::parse_for_domain(&Domain::Other("sensor".into()), "21.5"), HaState::Number(21.5));
         assert_eq!(HaState::parse_for_domain(&Domain::Lock, "unavailable"), HaState::Unavailable);
     }
+
+    #[test]
+    fn ha_state_from_value() {
+        assert_eq!(HaState::from_value(&serde_json::json!("on")), HaState::On);
+        assert_eq!(HaState::from_value(&serde_json::json!(21.5)), HaState::Number(21.5));
+        assert_eq!(HaState::from_value(&serde_json::json!(true)), HaState::String("true".into()));
+    }
 }

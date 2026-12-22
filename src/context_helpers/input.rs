@@ -32,27 +32,35 @@ fn resolve(target: impl Into<Target>, default: Domain) -> Result<(Domain, Target
 }
 
 impl HAClient {
+    async fn call_input_service(
+        &self,
+        default: Domain,
+        service: Service,
+        target: impl Into<Target>,
+        service_data: serde_json::Value,
+    ) -> Result<()> {
+        let (domain, target) = resolve(target, default)?;
+        self.call_service(domain, service, target, service_data).await
+    }
+
     /// Sets the value of `input_number` or `number` entities. A bare object id
     /// (`"target_temp"`) means `input_number.target_temp`.
     pub async fn set_number(&self, target: impl Into<Target>, value: f64) -> Result<()> {
-        let (domain, target) = resolve(target, Domain::InputNumber)?;
-        let service_data = json!({ "value": value });
-        self.call_service(domain, Service::SetValue, target, service_data).await
+        self.call_input_service(Domain::InputNumber, Service::SetValue, target, json!({ "value": value }))
+            .await
     }
 
     /// Sets the value of `input_text` or `text` entities. A bare object id means `input_text.<id>`.
     pub async fn set_text(&self, target: impl Into<Target>, value: &str) -> Result<()> {
-        let (domain, target) = resolve(target, Domain::InputText)?;
-        let service_data = json!({ "value": value });
-        self.call_service(domain, Service::SetValue, target, service_data).await
+        self.call_input_service(Domain::InputText, Service::SetValue, target, json!({ "value": value }))
+            .await
     }
 
     /// Selects an option of `input_select` or `select` entities. A bare object id means
     /// `input_select.<id>`.
     pub async fn select_option(&self, target: impl Into<Target>, option: &str) -> Result<()> {
-        let (domain, target) = resolve(target, Domain::InputSelect)?;
-        let service_data = json!({ "option": option });
-        self.call_service(domain, Service::SelectOption, target, service_data).await
+        self.call_input_service(Domain::InputSelect, Service::SelectOption, target, json!({ "option": option }))
+            .await
     }
 }
 

@@ -34,34 +34,48 @@ async fn open_ws(config: &ClientConfig) -> Result<WsStream> {
 /// the caller instead of retrying. `session` must have handed out `Action::Connect`.
 pub(crate) async fn connect_and_auth(session: &mut Session) -> Result<WsStream> {
     let config = session.config().clone();
-    tokio::time::timeout(config.connect_timeout, async {
-        let mut ws = open_ws(&config).await?;
-        session.on_connected(now());
-        loop {
-            while let Some(frame) = session.poll_transmit() {
-                ws.send(Message::Text(frame.into()))
-                    .await
-                    .map_err(|e| Error::Connection(format!("failed to send auth message: {e}")))?;
-            }
-            if session.is_connected() {
-                return Ok(ws);
-            }
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => session.on_frame(now(), &text),
-                Some(Ok(Message::Close(frame))) => {
-                    return Err(Error::Connection(format!("server closed the connection during handshake: {frame:?}")));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(Error::Connection(format!("handshake read error: {e}"))),
-                None => return Err(Error::Connection("connection closed during handshake".into())),
-            }
-            if let Some(error) = session.take_connect_error() {
-                return Err(error);
-            }
+    tokio::time::timeout(config.connect_timeout, drive_handshake(&config, session))
+        .await
+        .unwrap_or_else(|_| Err(Error::Connection(format!("timed out connecting to {}", config.url))))
+}
+
+async fn drive_handshake(config: &ClientConfig, session: &mut Session) -> Result<WsStream> {
+    let mut ws = open_ws(config).await?;
+    session.on_connected(now());
+    loop {
+        flush_outbox(&mut ws, session).await?;
+        if session.is_connected() {
+            return Ok(ws);
         }
-    })
-    .await
-    .unwrap_or_else(|_| Err(Error::Connection(format!("timed out connecting to {}", config.url))))
+        recv_handshake_frame(&mut ws, session).await?;
+        if let Some(error) = session.take_connect_error() {
+            return Err(error);
+        }
+    }
+}
+
+async fn flush_outbox(ws: &mut WsStream, session: &mut Session) -> Result<()> {
+    while let Some(frame) = session.poll_transmit() {
+        ws.send(Message::Text(frame.into()))
+            .await
+            .map_err(|e| Error::Connection(format!("failed to send auth message: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn recv_handshake_frame(ws: &mut WsStream, session: &mut Session) -> Result<()> {
+    match ws.next().await {
+        Some(Ok(Message::Text(text))) => {
+            session.on_frame(now(), &text);
+            Ok(())
+        }
+        Some(Ok(Message::Close(frame))) => {
+            Err(Error::Connection(format!("server closed the connection during handshake: {frame:?}")))
+        }
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(Error::Connection(format!("handshake read error: {e}"))),
+        None => Err(Error::Connection("connection closed during handshake".into())),
+    }
 }
 
 fn now() -> std::time::Instant {

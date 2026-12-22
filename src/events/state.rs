@@ -261,6 +261,15 @@ mod tests {
     }
 
     #[test]
+    fn ha_state_uses_domain_or_fallback() {
+        use crate::state::lock::LockState;
+        let lock = State::from_compressed("lock.door", &json!({"s": "open", "lc": 1.0})).unwrap();
+        assert_eq!(lock.ha_state(), HaState::Lock(LockState::Open));
+        let bare = State::from_compressed("bare", &json!({"s": "on", "lc": 1.0})).unwrap();
+        assert_eq!(bare.ha_state(), HaState::On);
+    }
+
+    #[test]
     fn state_change_helpers() {
         let s = |v: &str| Some(State::from_compressed("sensor.x", &json!({"s": v, "lc": 1.0})).unwrap());
         let change = |old, new| StateChange { entity_id: "sensor.x".into(), old_state: old, new_state: new };

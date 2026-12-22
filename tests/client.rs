@@ -2044,3 +2044,56 @@ async fn raw_source_delivers_payloads_and_is_resubscribed() {
 
     assert!(matches!(Source::raw(json!({"event_type": "x"})), Err(Error::InvalidInput(_))));
 }
+
+#[tokio::test]
+async fn get_history_and_state_at_time() {
+    let ha = MockHa::start().await;
+    let (client, mut conn) = ha.connect(ha.config()).await;
+    let start = chrono::DateTime::from_timestamp(1_793_187_500, 0).unwrap();
+    let end = chrono::DateTime::from_timestamp(1_793_187_600, 0).unwrap();
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let hist = client.get_history("sensor.temp", start, end, true).await;
+            let at = client.get_state_at_time("sensor.temp", end, chrono::TimeDelta::minutes(5)).await;
+            let missing = client.get_state_at_time("sensor.empty", end, chrono::TimeDelta::minutes(5)).await;
+            (hist, at, missing)
+        }
+    });
+
+    let msg = conn.recv_type("history/history_during_period").await;
+    assert_eq!(msg["entity_ids"], json!(["sensor.temp"]));
+    assert_eq!(msg["significant_changes_only"], json!(true));
+    conn.ok(
+        &msg["id"],
+        json!({
+            "sensor.temp": [
+                {"s": "20.5", "a": {"unit_of_measurement": "°C"}, "lu": 1793187510.0},
+                {"s": "21.0", "a": {}, "lu": 1793187550.0}
+            ]
+        }),
+    )
+    .await;
+
+    let msg2 = conn.recv_type("history/history_during_period").await;
+    conn.ok(
+        &msg2["id"],
+        json!({
+            "sensor.temp": [{"s": "21.0", "a": {}, "lu": 1793187550.0}]
+        }),
+    )
+    .await;
+
+    let msg3 = conn.recv_type("history/history_during_period").await;
+    conn.ok(&msg3["id"], json!({})).await;
+
+    let (hist, at, missing) = call.await.unwrap();
+    let hist = hist.unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].state, "20.5");
+    assert_eq!(hist[1].state, "21.0");
+    assert_eq!(at.unwrap().state, "21.0");
+    assert!(matches!(missing, Err(Error::Ha { code: HaErrorCode::NotFound, .. })));
+    drop(ha);
+}
