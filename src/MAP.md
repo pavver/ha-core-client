@@ -3,7 +3,7 @@ Library crate root for `ha-core-client`.
 Owns the sans-IO protocol state machine, Tokio WebSocket client/runner, typed state/event/trigger models, and helpers.
 
 - `lib.rs` - crate root, public re-exports, and top-level typed API wiring
-- `client.rs` - `HAClient` and `WeakClient` handle methods over the runner actor
+- `client/` - `HAClient` and `WeakClient` handle methods over the runner actor
 - `config.rs` - `ClientConfig` builder, timeouts, TLS, and redacted debug output
 - `connection.rs` - WebSocket connection opening, URL validation, and initial handshake driver
 - `error.rs` - crate `Error`, `Result`, and Home Assistant error code/translation types
