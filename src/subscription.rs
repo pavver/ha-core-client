@@ -35,7 +35,7 @@ impl Subscription {
     /// Wraps the subscription in a guard that unsubscribes when dropped.
     #[cfg(feature = "runtime")]
     pub fn guard(self, client: &crate::HAClient) -> SubscriptionGuard {
-        SubscriptionGuard { client: client.clone(), subscription: Some(self) }
+        SubscriptionGuard { client: client.clone(), subscription: self, active: true }
     }
 }
 
@@ -46,32 +46,35 @@ impl Subscription {
 #[must_use = "dropping the guard unsubscribes immediately"]
 pub struct SubscriptionGuard {
     client: crate::HAClient,
-    subscription: Option<Subscription>,
+    subscription: Subscription,
+    active: bool,
 }
 
 #[cfg(feature = "runtime")]
 impl SubscriptionGuard {
     pub fn subscription(&self) -> &Subscription {
-        self.subscription.as_ref().expect("present until dropped")
+        &self.subscription
     }
 
     /// Unsubscribes now and waits for Home Assistant to confirm.
     pub async fn unsubscribe(mut self) -> Result<()> {
-        let subscription = self.subscription.take().expect("present until dropped");
-        self.client.unsubscribe(subscription).await
+        self.active = false;
+        self.client.unsubscribe(self.subscription.clone()).await
     }
 
     /// Releases the subscription without unsubscribing.
     pub fn into_inner(mut self) -> Subscription {
-        self.subscription.take().expect("present until dropped")
+        self.active = false;
+        self.subscription.clone()
     }
 }
 
 #[cfg(feature = "runtime")]
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
-        if let Some(subscription) = self.subscription.take() {
-            self.client.unsubscribe_detached(subscription);
+        if self.active {
+            self.active = false;
+            self.client.unsubscribe_detached(self.subscription.clone());
         }
     }
 }

@@ -76,7 +76,7 @@ impl HAClient {
         let mut session = Session::new(config.clone());
         // The first attempt starts at once.
         let now = tokio::time::Instant::now().into_std();
-        let _ = session.poll_action(now);
+        if session.poll_action(now).is_none() { log::debug!("session did not request initial connect"); }
         let ws = connection::connect_and_auth(&mut session).await?;
 
         Ok(Self::spawn(config, session, Some(ws)))

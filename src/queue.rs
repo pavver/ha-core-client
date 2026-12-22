@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::Notify;
 
-use crate::events::{StateChange, SubEvent, SubscriptionStatus};
+use crate::events::{SubEvent, SubscriptionStatus};
 use crate::subscription::Subscription;
 
 struct State {
@@ -146,17 +146,21 @@ fn push_data(st: &mut State, event: SubEvent, capacity: usize) {
 
 /// A state change whose state string stays the same (an attribute-only update).
 fn keeps_state(event: &SubEvent) -> bool {
-    matches!(event, SubEvent::StateChanged(StateChange { old_state: Some(old), new_state: Some(new), .. }) if old.state == new.state)
+    matches!(
+        event,
+        SubEvent::StateChanged(change)
+            if matches!((&change.old_state, &change.new_state), (Some(old), Some(new)) if old.state == new.state)
+    )
 }
 
 /// Merges `event` into the last queued event if both are state changes of the same
 /// entity: the queued event keeps its `old_state` and takes the new `new_state`.
 /// Returns the event back if it was not merged.
 fn merge_into_last(items: &mut VecDeque<SubEvent>, event: SubEvent) -> Option<SubEvent> {
-    let SubEvent::StateChanged(StateChange { entity_id, new_state, .. }) = &event else { return Some(event) };
+    let SubEvent::StateChanged(incoming) = &event else { return Some(event) };
     match items.back_mut() {
-        Some(SubEvent::StateChanged(StateChange { entity_id: queued_id, new_state: queued_new, .. })) if queued_id == entity_id => {
-            *queued_new = new_state.clone();
+        Some(SubEvent::StateChanged(queued)) if queued.entity_id == incoming.entity_id => {
+            queued.new_state = incoming.new_state.clone();
             None
         }
         _ => Some(event),
@@ -215,6 +219,7 @@ impl QueueRx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::StateChange;
     use crate::events::{BusEvent, State as EntityState};
     use serde_json::json;
 
@@ -223,7 +228,7 @@ mod tests {
 
     fn change(entity: &str, from: &str, to: &str) -> SubEvent {
         let s = |v: &str| Some(EntityState::from_compressed(entity, &json!({"s": v, "lc": 1.0})).unwrap());
-        SubEvent::StateChanged(StateChange { entity_id: entity.into(), old_state: s(from), new_state: s(to) })
+        SubEvent::StateChanged(Box::new(StateChange { entity_id: entity.into(), old_state: s(from), new_state: s(to) }))
     }
 
     fn status(status: SubscriptionStatus) -> SubEvent {
@@ -232,10 +237,11 @@ mod tests {
 
     fn describe(e: &SubEvent) -> String {
         match e {
-            SubEvent::StateChanged(StateChange { entity_id, old_state, new_state }) => format!(
-                "{entity_id}:{}->{}",
-                old_state.as_ref().unwrap().state,
-                new_state.as_ref().unwrap().state
+            SubEvent::StateChanged(change) => format!(
+                "{}:{}->{}",
+                change.entity_id,
+                change.old_state.as_ref().unwrap().state,
+                change.new_state.as_ref().unwrap().state
             ),
             SubEvent::Status { status, .. } => format!("{status:?}"),
             SubEvent::Bus(BusEvent { event_type, .. }) => event_type.clone(),

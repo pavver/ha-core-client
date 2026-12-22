@@ -193,11 +193,9 @@ pub struct Silence {
 
 /// The event type the runner and the queue work with. Public types are derived from it by
 /// each [`Source`](crate::Source)'s conversion, in the subscription's worker.
-// States are kept unboxed so callbacks can pattern-match them directly.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub(crate) enum SubEvent {
-    StateChanged(StateChange),
+    StateChanged(Box<StateChange>),
     ServiceCall(ServiceCall),
     Bus(BusEvent),
     TriggerFired(TriggerFired),
@@ -249,7 +247,7 @@ impl SubEvent {
     pub(crate) fn from_state_changed(payload: Value) -> SubEvent {
         let bus = BusEvent::from_payload(payload);
         match serde_json::from_value::<StateChange>(bus.data.clone()) {
-            Ok(change) => SubEvent::StateChanged(change),
+            Ok(change) => SubEvent::StateChanged(Box::new(change)),
             Err(e) => {
                 log::warn!("Failed to deserialize state_changed event data: {e}");
                 SubEvent::Bus(bus)
@@ -276,7 +274,7 @@ impl SubEvent {
     pub(crate) fn from_entity_trigger(payload: Value) -> SubEvent {
         let fired = TriggerFired::from_payload(payload);
         match serde_json::from_value::<StateChange>(fired.trigger.clone()) {
-            Ok(change) => SubEvent::StateChanged(change),
+            Ok(change) => SubEvent::StateChanged(Box::new(change)),
             Err(e) => {
                 log::warn!("Failed to deserialize entity state change: {e}");
                 SubEvent::TriggerFired(fired)
@@ -340,7 +338,8 @@ mod tests {
             "context": {"id": "01X", "parent_id": null, "user_id": null}
         });
         match SubEvent::from_entity_trigger(payload) {
-            SubEvent::StateChanged(StateChange { entity_id, old_state, new_state }) => {
+            SubEvent::StateChanged(change) => {
+                let StateChange { entity_id, old_state, new_state } = *change;
                 assert_eq!(entity_id, "sensor.solar");
                 assert_eq!(old_state.unwrap().state, "31");
                 assert_eq!(new_state.unwrap().state, "19");
@@ -369,7 +368,7 @@ mod tests {
             "event_type": "state_changed",
             "data": {"entity_id": "sensor.solar", "old_state": state_json("1"), "new_state": state_json("2")}
         }));
-        assert!(matches!(e, SubEvent::StateChanged(StateChange { new_state: Some(_), .. })));
+        assert!(matches!(e, SubEvent::StateChanged(ref c) if c.new_state.is_some()));
 
         let e = SubEvent::from_service_call(json!({
             "event_type": "call_service",

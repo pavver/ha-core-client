@@ -167,7 +167,13 @@ struct SubEntry {
 }
 
 fn null_result() -> Box<RawValue> {
-    RawValue::from_string("null".into()).expect("null is valid JSON")
+    Box::<RawValue>::default()
+}
+
+fn reply<T>(tx: oneshot::Sender<T>, val: T) {
+    if tx.send(val).is_err() {
+        log::trace!("Caller dropped response channel before reply");
+    }
 }
 
 enum PendingKind {
@@ -337,9 +343,6 @@ pub struct Session {
     client_id: u64,
     phase: Phase,
     state: ConnectionState,
-    /// The time passed to the call being handled; internal steps use it instead of
-    /// threading a parameter through every handler.
-    now: Option<Instant>,
     /// Reconnect attempts since the last session that stayed up.
     attempt: u32,
     connected_at: Option<Instant>,
@@ -393,7 +396,6 @@ impl Session {
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             phase: Phase::Disconnected { connect_at: None },
             state: ConnectionState::Connecting,
-            now: None,
             attempt: 0,
             connected_at: None,
             connect_error: None,
@@ -421,10 +423,6 @@ impl Session {
         &self.config
     }
 
-    fn now(&self) -> Instant {
-        self.now.expect("every entry point records the current time first")
-    }
-
     // --- Transport interface ---
 
     /// The current connection state.
@@ -445,7 +443,6 @@ impl Session {
     /// What the embedder must do with the transport next, if anything. Call it in a loop
     /// until it returns `None`, on every tick.
     pub fn poll_action(&mut self, now: Instant) -> Option<Action> {
-        self.now = Some(now);
         if let Some(action) = self.actions.pop_front() {
             return Some(action);
         }
@@ -480,7 +477,6 @@ impl Session {
     /// The transport is open (the WebSocket handshake is done). Authentication follows
     /// from the frames Home Assistant sends.
     pub fn on_connected(&mut self, now: Instant) {
-        self.now = Some(now);
         match self.phase {
             Phase::Disconnected { .. } | Phase::Connecting { .. } => {
                 self.outbox.clear();
@@ -498,13 +494,11 @@ impl Session {
     /// flight fails with [`Error::ConnectionLost`], subscriptions become `Interrupted`
     /// and the reconnect is scheduled with backoff.
     pub fn on_disconnected(&mut self, now: Instant, reason: &str) {
-        self.now = Some(now);
-        self.connection_ended(reason, false);
+        self.connection_ended(now, reason, false);
     }
 
     /// Any traffic that is not a text frame (ping, pong, binary) counts as a sign of life.
     pub fn on_activity(&mut self, now: Instant) {
-        self.now = Some(now);
         if self.is_connected() {
             self.last_rx = Some(now);
         }
@@ -512,12 +506,11 @@ impl Session {
 
     /// A text frame arrived from Home Assistant.
     pub fn on_frame(&mut self, now: Instant, text: &str) {
-        self.now = Some(now);
         match &self.phase {
-            Phase::Handshake { .. } => self.handshake_frame(text),
+            Phase::Handshake { .. } => self.handshake_frame(now, text),
             Phase::Connected => {
                 self.last_rx = Some(now);
-                self.handle_text(text);
+                self.handle_text(now, text);
             }
             _ => log::debug!("Ignoring a frame received while not connected"),
         }
@@ -527,12 +520,11 @@ impl Session {
     /// connect that takes too long. Call it regularly; every 100 ms to 1 s is plenty (a
     /// quarter of the shortest configured timeout, at most 1 s, is what `HAClient` uses).
     pub fn tick(&mut self, now: Instant) {
-        self.now = Some(now);
         match self.phase {
             Phase::Connecting { deadline } | Phase::Handshake { deadline, .. } if now >= deadline => {
-                self.connection_ended("timed out connecting", true);
+                self.connection_ended(now, "timed out connecting", true);
             }
-            Phase::Connected => self.housekeeping(),
+            Phase::Connected => self.housekeeping(now),
             _ => {}
         }
     }
@@ -547,8 +539,7 @@ impl Session {
     /// Stops the session for good: in-flight requests fail with [`Error::Stopped`] and
     /// subscriptions end with [`SubscriptionStatus::Closed`]. The state becomes
     /// [`ConnectionState::Stopped`]; a pending [`Action::Close`] tells the host to drop the socket.
-    pub fn stop(&mut self, now: Instant) {
-        self.now = Some(now);
+    pub fn stop(&mut self, _now: Instant) {
         if matches!(self.phase, Phase::Terminal) {
             return;
         }
@@ -587,8 +578,7 @@ impl Session {
 
     /// The connection (or the attempt to make one) is over. `close`: the host must drop its
     /// socket (the session ended it, the host did not notice).
-    fn connection_ended(&mut self, reason: &str, close: bool) {
-        let now = self.now();
+    fn connection_ended(&mut self, now: Instant, reason: &str, close: bool) {
         match self.phase {
             Phase::Connected => {
                 // The backoff starts over only after a session that stayed up, so a connection
@@ -616,23 +606,23 @@ impl Session {
     }
 
     /// A failed handshake: remembered for the caller, then handled like any lost connection.
-    fn handshake_failed(&mut self, error: Error) {
+    fn handshake_failed(&mut self, now: Instant, error: Error) {
         let reason = error.to_string();
         self.connect_error = Some(error);
-        self.connection_ended(&reason, true);
+        self.connection_ended(now, &reason, true);
     }
 
-    fn handshake_frame(&mut self, text: &str) {
+    fn handshake_frame(&mut self, now: Instant, text: &str) {
         let msg: Incoming = match serde_json::from_str(text) {
             Ok(msg) => msg,
-            Err(e) => return self.handshake_failed(Error::Protocol(format!("invalid handshake message: {e}"))),
+            Err(e) => return self.handshake_failed(now, Error::Protocol(format!("invalid handshake message: {e}"))),
         };
         let Phase::Handshake { stage, .. } = &self.phase else { return };
         match stage {
             HandshakeStage::AwaitAuthRequired => {
                 if msg.msg_type != "auth_required" {
                     let error = Error::Protocol(format!("expected 'auth_required', got '{}'", msg.msg_type));
-                    return self.handshake_failed(error);
+                    return self.handshake_failed(now, error);
                 }
                 // The token is never logged.
                 self.outbox.push_back(protocol::auth(&self.config.token));
@@ -649,7 +639,7 @@ impl Session {
                             MIN_HA_VERSION.0, MIN_HA_VERSION.1
                         );
                     }
-                    self.start_session();
+                    self.start_session(now);
                 }
                 "auth_invalid" => {
                     let message = msg.message.unwrap_or_else(|| "invalid access token".into());
@@ -661,22 +651,21 @@ impl Session {
                 }
                 other => {
                     let error = Error::Protocol(format!("expected 'auth_ok' or 'auth_invalid', got '{other}'"));
-                    self.handshake_failed(error);
+                    self.handshake_failed(now, error);
                 }
             },
         }
     }
 
     /// Authentication succeeded: ids restart, subscriptions are re-sent.
-    fn start_session(&mut self) {
-        let now = self.now();
+    fn start_session(&mut self, now: Instant) {
         self.phase = Phase::Connected;
         self.connected_at = Some(now);
         self.connect_error = None;
         self.next_msg_id = 1;
         self.last_rx = Some(now);
         self.ping = None;
-        self.resubscribe();
+        self.resubscribe(now);
         self.set_state(ConnectionState::Connected);
     }
 
@@ -770,9 +759,8 @@ impl Session {
     /// Handles a command from a user handle: sends it if connected, answers it from the
     /// offline rules otherwise.
     pub(crate) fn handle_command(&mut self, now: Instant, cmd: Command) {
-        self.now = Some(now);
         match self.phase {
-            Phase::Connected => self.handle_online_command(cmd),
+            Phase::Connected => self.handle_online_command(now, cmd),
             Phase::Terminal => Self::reject_command(cmd),
             _ => self.handle_offline_command(cmd),
         }
@@ -802,7 +790,7 @@ impl Session {
             }
             Command::Unsubscribe { id, responder } => {
                 self.close_subscription(id, SubscriptionStatus::Unsubscribed);
-                let _ = responder.send(Ok(Value::Null));
+                reply(responder, Ok(Value::Null));
             }
         }
     }
@@ -825,7 +813,7 @@ impl Session {
                         self.confirm(sub_id, r);
                     } else {
                         self.remove_subscription(sub_id);
-                        let _ = r.send(Err(Error::Stopped));
+                        reply(r, Err(Error::Stopped));
                     }
                 }
                 // The server-side subscription ended with the connection.
@@ -857,8 +845,8 @@ impl Session {
 
     /// Queues `request` with the next message id. The pending entry is registered
     /// first so that `end_session` can fail it if the connection is lost before the answer.
-    fn send(&mut self, request: Request, kind: PendingKind) {
-        let deadline = self.now() + self.config.request_timeout;
+    fn send(&mut self, now: Instant, request: Request, kind: PendingKind) {
+        let deadline = now + self.config.request_timeout;
         self.send_until(request, kind, deadline);
     }
 
@@ -879,18 +867,18 @@ impl Session {
     }
 
     /// Unsubscribes from a server-side subscription we no longer route.
-    fn unsubscribe_orphan(&mut self, ha_id: u64) {
-        self.unsubscribe_server(ha_id, None);
+    fn unsubscribe_orphan(&mut self, now: Instant, ha_id: u64) {
+        self.unsubscribe_server(now, ha_id, None);
     }
 
-    fn unsubscribe_server(&mut self, ha_id: u64, responder: Option<oneshot::Sender<Result<Value>>>) {
+    fn unsubscribe_server(&mut self, now: Instant, ha_id: u64, responder: Option<oneshot::Sender<Result<Value>>>) {
         // Events already in flight for it are ignored until Home Assistant confirms.
         self.orphans.insert(ha_id);
-        self.send(protocol::unsubscribe(ha_id), PendingKind::Unsubscribe { ha_id, responder });
+        self.send(now, protocol::unsubscribe(ha_id), PendingKind::Unsubscribe { ha_id, responder });
     }
 
     /// Re-sends every subscription, in creation order, with fresh ids.
-    fn resubscribe(&mut self) {
+    fn resubscribe(&mut self, now: Instant) {
         let subs: Vec<(u64, Request)> = self.subs.iter().map(|(id, s)| (*id, s.request.clone())).collect();
         if !subs.is_empty() {
             log::info!("Restoring {} subscription(s)...", subs.len());
@@ -903,43 +891,43 @@ impl Session {
             .collect();
         self.restore_acked.clear();
         for (sub_id, request) in subs {
-            self.send(request, PendingKind::Subscribe { sub_id, responder: None });
+            self.send(now, request, PendingKind::Subscribe { sub_id, responder: None });
         }
     }
 
-    fn handle_online_command(&mut self, cmd: Command) {
+    fn handle_online_command(&mut self, now: Instant, cmd: Command) {
         match cmd {
             // The caller gave up while the command was queued: it has reported a timeout, so the
             // request must not take effect afterwards (a service call would run unseen).
             Command::Request { responder, .. } if responder.is_closed() => {}
             Command::GetStateOnce { responder, .. } if responder.is_closed() => {}
             Command::Request { request, responder } => {
-                self.send(request, PendingKind::Request(responder));
+                self.send(now, request, PendingKind::Request(responder));
             }
             Command::GetStateOnce { entity_id, responder } => {
                 let request = protocol::subscribe_entities(&[&entity_id]);
-                self.send(request, PendingKind::StateOnce { entity_id, responder });
+                self.send(now, request, PendingKind::StateOnce { entity_id, responder });
             }
             // The caller gave up while the command was queued.
             Command::Subscribe { responder, .. } if responder.is_closed() => {}
             Command::Subscribe { kind, request, delivery, responder } => {
                 let sub_id = self.add_subscription(kind, request.clone(), delivery);
-                self.send(request, PendingKind::Subscribe { sub_id, responder: Some(responder) });
+                self.send(now, request, PendingKind::Subscribe { sub_id, responder: Some(responder) });
             }
             Command::Unsubscribe { id, responder } => {
                 match self.close_subscription(id, SubscriptionStatus::Unsubscribed) {
-                    Some(ha_id) => self.unsubscribe_server(ha_id, Some(responder)),
+                    Some(ha_id) => self.unsubscribe_server(now, ha_id, Some(responder)),
                     // Not yet acknowledged: `handle_result` unsubscribes once the ack arrives.
-                    None => drop(responder.send(Ok(Value::Null))),
+                    None => reply(responder, Ok(Value::Null)),
                 }
             }
         }
-        self.send_restore_read();
+        self.send_restore_read(now);
     }
 
     /// Once every entity subscription has been re-subscribed (or has left), reads the
     /// current state of all of them with one `subscribe_entities`.
-    fn send_restore_read(&mut self) {
+    fn send_restore_read(&mut self, now: Instant) {
         if !self.restoring.is_empty() || self.restore_acked.is_empty() {
             return;
         }
@@ -953,10 +941,10 @@ impl Session {
             })
             .collect();
         let request = protocol::subscribe_entities(&entity_ids.into_iter().collect::<Vec<_>>());
-        self.send(request, PendingKind::ResyncBatch { sub_ids });
+        self.send(now, request, PendingKind::ResyncBatch { sub_ids });
     }
 
-    fn handle_text(&mut self, text: &str) {
+    fn handle_text(&mut self, now: Instant, text: &str) {
         log::trace!("<<< {text}");
         let msg: Incoming = match serde_json::from_str(text) {
             Ok(msg) => msg,
@@ -978,9 +966,9 @@ impl Session {
                         Error::Protocol("request failed without an error message".into())
                     }))
                 };
-                self.handle_result(id, outcome)
+                self.handle_result(now, id, outcome)
             }
-            "event" => self.handle_event(id, msg.event.unwrap_or(Value::Null)),
+            "event" => self.handle_event(now, id, msg.event.unwrap_or(Value::Null)),
             "pong" => {
                 if self.ping.is_some_and(|(ping_id, _)| ping_id == id) {
                     self.ping = None;
@@ -990,38 +978,38 @@ impl Session {
         }
     }
 
-    fn handle_result(&mut self, id: u64, outcome: Result<Box<RawValue>>) {
-        self.process_result(id, outcome);
+    fn handle_result(&mut self, now: Instant, id: u64, outcome: Result<Box<RawValue>>) {
+        self.process_result(now, id, outcome);
         // The result may have been the last outstanding re-subscription.
-        self.send_restore_read();
+        self.send_restore_read(now);
     }
 
-    fn process_result(&mut self, id: u64, outcome: Result<Box<RawValue>>) {
+    fn process_result(&mut self, now: Instant, id: u64, outcome: Result<Box<RawValue>>) {
         let Some(pending) = self.pending.remove(&id) else {
             if self.expired_subscribes.remove(&id) && outcome.is_ok() && !self.orphans.contains(&id) {
                 log::debug!("Late acknowledgement of expired subscription request {id}; unsubscribing");
-                return self.unsubscribe_orphan(id);
+                return self.unsubscribe_orphan(now, id);
             }
             log::debug!("Result for unknown or expired request id {id}");
             return;
         };
         match pending.kind {
-            PendingKind::Request(r) => drop(r.send(outcome)),
+            PendingKind::Request(r) => reply(r, outcome),
             PendingKind::Unsubscribe { ha_id, responder } => {
                 // Home Assistant sends nothing more for it after this answer.
                 self.orphans.remove(&ha_id);
                 match (responder, outcome) {
-                    (Some(r), outcome) => drop(r.send(outcome.map(|_| Value::Null))),
+                    (Some(r), outcome) => reply(r, outcome.map(|_| Value::Null)),
                     (None, Err(e)) => log::debug!("Unsubscribing {ha_id} failed: {e}"),
                     (None, Ok(_)) => {}
                 }
             }
             PendingKind::Subscribe { sub_id, responder } => match outcome {
-                Ok(_) => self.subscription_acknowledged(id, sub_id, responder, pending.deadline),
+                Ok(_) => self.subscription_acknowledged(now, id, sub_id, responder, pending.deadline),
                 Err(e) => match responder {
                     Some(r) => {
                         self.remove_subscription(sub_id);
-                        let _ = r.send(Err(e));
+                        reply(r, Err(e));
                     }
                     None => {
                         log::error!("Home Assistant rejected re-subscription {sub_id}: {e}. Dropping it.");
@@ -1041,7 +1029,7 @@ impl Session {
             }
             PendingKind::StateOnce { responder, .. } => {
                 if let Err(e) = outcome {
-                    let _ = responder.send(Err(e));
+                    reply(responder, Err(e));
                 }
             }
             PendingKind::Resync { sub_id, responder } => {
@@ -1049,7 +1037,7 @@ impl Session {
                     log::warn!("Could not read the state of subscription {sub_id}: {e}");
                 }
                 if let Some(ha_id) = self.resync_failed(sub_id, false, responder) {
-                    self.unsubscribe_orphan(ha_id);
+                    self.unsubscribe_orphan(now, ha_id);
                 }
             }
             PendingKind::ResyncBatch { sub_ids } => {
@@ -1080,6 +1068,7 @@ impl Session {
 
     fn subscription_acknowledged(
         &mut self,
+        now: Instant,
         ha_id: u64,
         sub_id: u64,
         responder: Option<SubscribeResponder>,
@@ -1088,7 +1077,7 @@ impl Session {
         let restoring = responder.is_none();
         let Some(entry) = self.subs.get_mut(&sub_id) else {
             // Unsubscribed while the ack was in flight.
-            return self.unsubscribe_orphan(ha_id);
+            return self.unsubscribe_orphan(now, ha_id);
         };
         entry.ha_id = Some(ha_id);
         let read = match &entry.kind {
@@ -1118,7 +1107,7 @@ impl Session {
             }
             None => {
                 if let Some(ha_id) = responder.and_then(|r| self.confirm(sub_id, r)) {
-                    self.unsubscribe_orphan(ha_id);
+                    self.unsubscribe_orphan(now, ha_id);
                 }
                 if restoring {
                     self.restored(sub_id);
@@ -1132,7 +1121,7 @@ impl Session {
         }
     }
 
-    fn handle_event(&mut self, id: u64, payload: Value) {
+    fn handle_event(&mut self, now: Instant, id: u64, payload: Value) {
         match self.pending.get(&id).map(|p| &p.kind) {
             Some(PendingKind::StateOnce { .. }) => {
                 let Some(Pending { kind: PendingKind::StateOnce { entity_id, responder }, .. }) =
@@ -1145,8 +1134,8 @@ impl Session {
                     Ok(None) => Err(Error::ha(HaErrorCode::NotFound, format!("Entity '{entity_id}' not found"))),
                     Err(e) => Err(Error::from(e)),
                 };
-                let _ = responder.send(state);
-                return self.unsubscribe_orphan(id);
+                reply(responder, state);
+                return self.unsubscribe_orphan(now, id);
             }
             Some(PendingKind::Resync { .. }) => {
                 let Some(Pending { kind: PendingKind::Resync { sub_id, responder }, .. }) = self.pending.remove(&id)
@@ -1154,9 +1143,9 @@ impl Session {
                     unreachable!()
                 };
                 if let Some(dropped) = self.apply_resync(sub_id, false, responder, &payload) {
-                    self.unsubscribe_orphan(dropped);
+                    self.unsubscribe_orphan(now, dropped);
                 }
-                return self.unsubscribe_orphan(id);
+                return self.unsubscribe_orphan(now, id);
             }
             Some(PendingKind::ResyncBatch { .. }) => {
                 let Some(Pending { kind: PendingKind::ResyncBatch { sub_ids }, .. }) = self.pending.remove(&id) else {
@@ -1165,7 +1154,7 @@ impl Session {
                 for sub_id in sub_ids {
                     self.apply_resync(sub_id, true, None, &payload);
                 }
-                return self.unsubscribe_orphan(id);
+                return self.unsubscribe_orphan(now, id);
             }
             Some(&PendingKind::Subscribe { sub_id, .. }) => {
                 if let Some(entry) = self.subs.get_mut(&sub_id) {
@@ -1182,7 +1171,7 @@ impl Session {
             // created anyway. Cancel it once so it stops sending events.
             if !self.orphans.contains(&id) {
                 log::debug!("Event for unknown subscription id {id}; unsubscribing");
-                self.unsubscribe_orphan(id);
+                self.unsubscribe_orphan(now, id);
             }
             return;
         };
@@ -1222,7 +1211,7 @@ impl Session {
             if current.is_none() {
                 let ha_id = self.remove_subscription(sub_id);
                 let message = format!("Entity '{entity_id}' not found");
-                let _ = r.send(Err(Error::ha(HaErrorCode::NotFound, message)));
+                reply(r, Err(Error::ha(HaErrorCode::NotFound, message)));
                 return ha_id;
             }
             entry.last_state = Some(current);
@@ -1231,7 +1220,7 @@ impl Session {
         let missed = restoring && changed(entry.last_state.as_ref().map(Option::as_ref), current.as_ref());
         let old_state = entry.last_state.replace(current.clone()).flatten();
         if missed {
-            entry.events.push(SubEvent::StateChanged(StateChange { entity_id, old_state, new_state: current }));
+            entry.events.push(SubEvent::StateChanged(Box::new(StateChange { entity_id, old_state, new_state: current })));
         }
         if restoring {
             self.restored(sub_id);
@@ -1240,8 +1229,7 @@ impl Session {
     }
 
     /// Expires timed-out requests and checks the connection with `ping`.
-    fn housekeeping(&mut self) {
-        let now = self.now();
+    fn housekeeping(&mut self, now: Instant) {
         let expired: Vec<u64> = self.pending.iter().filter(|(_, p)| p.deadline <= now).map(|(id, _)| *id).collect();
         let mut retry = Vec::new();
         let mut abandoned = Vec::new();
@@ -1251,11 +1239,11 @@ impl Session {
                 self.expired_subscribes.insert(id);
             }
             match pending.kind {
-                PendingKind::Request(r) => drop(r.send(Err(Error::Timeout))),
-                PendingKind::StateOnce { responder, .. } => drop(responder.send(Err(Error::Timeout))),
+                PendingKind::Request(r) => reply(r, Err(Error::Timeout)),
+                PendingKind::StateOnce { responder, .. } => reply(responder, Err(Error::Timeout)),
                 PendingKind::Subscribe { sub_id, responder: Some(r) } => {
                     self.remove_subscription(sub_id);
-                    let _ = r.send(Err(Error::Timeout));
+                    reply(r, Err(Error::Timeout));
                 }
                 // Retried on this connection rather than by reconnecting, which would
                 // interrupt every other subscription too. Should Home Assistant still
@@ -1268,7 +1256,7 @@ impl Session {
                 }
                 PendingKind::Resync { sub_id, responder: Some(r), .. } => {
                     abandoned.extend(self.remove_subscription(sub_id));
-                    let _ = r.send(Err(Error::Timeout));
+                    reply(r, Err(Error::Timeout));
                 }
                 PendingKind::Resync { responder: None, .. } => {}
                 PendingKind::ResyncBatch { sub_ids } => {
@@ -1278,22 +1266,22 @@ impl Session {
                 }
                 PendingKind::Unsubscribe { responder, .. } => {
                     if let Some(r) = responder {
-                        let _ = r.send(Err(Error::Timeout));
+                        reply(r, Err(Error::Timeout));
                     }
                 }
             }
         }
         for ha_id in abandoned {
-            self.unsubscribe_orphan(ha_id);
+            self.unsubscribe_orphan(now, ha_id);
         }
         // A removed subscription may have been the last one the batched read waited for.
-        self.send_restore_read();
+        self.send_restore_read(now);
         for sub_id in retry {
             let Some(entry) = self.subs.get_mut(&sub_id) else { continue };
             log::warn!("Home Assistant did not confirm restored subscription {sub_id} in time; retrying");
             entry.early.clear();
             let request = entry.request.clone();
-            self.send(request, PendingKind::Subscribe { sub_id, responder: None });
+            self.send(now, request, PendingKind::Subscribe { sub_id, responder: None });
         }
 
         let config = &self.config;
@@ -1301,7 +1289,7 @@ impl Session {
         match self.ping {
             Some((_, sent)) if now.duration_since(sent) >= config.pong_timeout => {
                 let reason = format!("no pong within {:?}", config.pong_timeout);
-                self.connection_ended(&reason, true);
+                self.connection_ended(now, &reason, true);
             }
             None if now.duration_since(last_rx) >= config.ping_interval => {
                 let id = self.next_msg_id;
@@ -1395,11 +1383,11 @@ impl SubEntry {
     /// that `last_state` already includes is skipped: the same update (seen by both the
     /// state re-read and the trigger) or, with `or_older`, an earlier one.
     fn push_entity_event(&mut self, event: SubEvent, or_older: bool) {
-        if let (SubKind::EntityState { .. }, SubEvent::StateChanged(StateChange { new_state, .. })) = (&self.kind, &event) {
-            if covered(self.last_state.as_ref().and_then(Option::as_ref), new_state.as_ref(), or_older) {
+        if let (SubKind::EntityState { .. }, SubEvent::StateChanged(change)) = (&self.kind, &event) {
+            if covered(self.last_state.as_ref().and_then(Option::as_ref), change.new_state.as_ref(), or_older) {
                 return;
             }
-            self.last_state = Some(new_state.clone());
+            self.last_state = Some(change.new_state.clone());
         }
         self.events.push(event);
     }

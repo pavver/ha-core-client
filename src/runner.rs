@@ -103,7 +103,9 @@ impl Runner {
             };
             match self.online(&mut stream, &mut cmd_rx, &mut shutdown_rx).await {
                 Ending::Stop => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), stream.close(None)).await;
+                    if let Err(err) = tokio::time::timeout(Duration::from_secs(2), stream.close(None)).await {
+                        log::debug!("timed out closing WebSocket on stop: {err}");
+                    }
                     break;
                 }
                 Ending::Lost => {}
@@ -231,7 +233,9 @@ impl Runner {
 /// Resolves once shutdown is requested. Returns `()` so no (non-`Send`) watch guard
 /// is held inside `select!`.
 async fn stopped(shutdown_rx: &mut watch::Receiver<bool>) {
-    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+    if let Err(err) = shutdown_rx.wait_for(|stop| *stop).await {
+        log::debug!("shutdown channel closed: {err}");
+    }
 }
 
 /// Runs a subscription's callbacks sequentially, so events are handled in order.

@@ -96,7 +96,7 @@ impl Source<StateChange> {
             request: protocol::subscribe_trigger(&trigger),
             kind: SubKind::EntityState { entity_id, changes, merge: true },
             convert: |event| match event {
-                SubEvent::StateChanged(change) => Some(change),
+                SubEvent::StateChanged(change) => Some(*change),
                 _ => None,
             },
         }
@@ -109,7 +109,7 @@ impl Source<StateChange> {
             request: protocol::subscribe_events("state_changed"),
             kind: SubKind::StateChangedEvents,
             convert: |event| match event {
-                SubEvent::StateChanged(change) => Some(change),
+                SubEvent::StateChanged(change) => Some(*change),
                 _ => None,
             },
         }
@@ -149,7 +149,10 @@ impl Source<BusEvent> {
 impl Source<TriggerFired> {
     /// A Home Assistant trigger: a [`Trigger`] or any of its platform structs.
     pub fn trigger(trigger: impl Into<Trigger>) -> Self {
-        let trigger = serde_json::to_value(trigger.into()).expect("a Trigger always serializes to a JSON object");
+        let trigger = serde_json::to_value(trigger.into()).unwrap_or_else(|err| {
+            log::error!("failed to serialize trigger: {err}");
+            Value::Null
+        });
         Self::trigger_object(trigger)
     }
 
@@ -161,7 +164,10 @@ impl Source<TriggerFired> {
         T: Into<Trigger>,
     {
         let triggers: Vec<Trigger> = triggers.into_iter().map(Into::into).collect();
-        let triggers = serde_json::to_value(triggers).expect("Triggers always serialize to JSON objects");
+        let triggers = serde_json::to_value(triggers).unwrap_or_else(|err| {
+            log::error!("failed to serialize triggers: {err}");
+            Value::Null
+        });
         Self::trigger_object(triggers)
     }
 

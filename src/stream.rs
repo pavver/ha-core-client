@@ -26,7 +26,8 @@ use crate::HAClient;
 #[must_use = "dropping the stream unsubscribes immediately"]
 pub struct EventStream<T> {
     client: HAClient,
-    subscription: Option<Subscription>,
+    subscription: Subscription,
+    active: bool,
     inner: Pin<Box<dyn Stream<Item = SubEvent> + Send>>,
     convert: fn(SubEvent) -> Option<T>,
 }
@@ -39,18 +40,18 @@ impl<T> EventStream<T> {
         convert: fn(SubEvent) -> Option<T>,
     ) -> Self {
         let inner = futures_util::stream::unfold(rx, |rx| async move { rx.recv().await.map(|event| (event, rx)) });
-        Self { client, subscription: Some(subscription), inner: Box::pin(inner), convert }
+        Self { client, subscription, active: true, inner: Box::pin(inner), convert }
     }
 
     /// The subscription, e.g. for [`HAClient::unsubscribe`].
     pub fn subscription(&self) -> &Subscription {
-        self.subscription.as_ref().expect("present until dropped")
+        &self.subscription
     }
 
     /// Unsubscribes now and waits for Home Assistant to confirm.
     pub async fn unsubscribe(mut self) -> Result<()> {
-        let subscription = self.subscription.take().expect("present until dropped");
-        self.client.unsubscribe(subscription).await
+        self.active = false;
+        self.client.unsubscribe(self.subscription.clone()).await
     }
 }
 
@@ -62,7 +63,7 @@ impl<T> Stream for EventStream<T> {
         loop {
             match this.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(event)) => {
-                    let sub_id = this.subscription.as_ref().map_or(0, Subscription::id);
+                    let sub_id = this.subscription.id();
                     if let Some(update) = into_update(this.convert, event, sub_id) {
                         return Poll::Ready(Some(update));
                     }
@@ -76,8 +77,9 @@ impl<T> Stream for EventStream<T> {
 
 impl<T> Drop for EventStream<T> {
     fn drop(&mut self) {
-        if let Some(subscription) = self.subscription.take() {
-            self.client.unsubscribe_detached(subscription);
+        if self.active {
+            self.active = false;
+            self.client.unsubscribe_detached(self.subscription.clone());
         }
     }
 }
