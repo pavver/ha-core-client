@@ -23,19 +23,19 @@ rustls-tls = ["runtime", "tokio-tungstenite/rustls-tls-native-roots"]
 
 [dependencies]
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"], optional = true }
-tokio = { version = "1.48.0", features = ["sync"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.145", features = ["raw_value"] }
-thiserror = "2.0.17"
-chrono = { version = "0.4.42", features = ["serde"] }
-log = "0.4.29"
+tokio = { version = "1.55.0", features = ["sync"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+thiserror = "2.0.21"
+chrono = { version = "0.4.46", features = ["serde"] }
+log = "0.4.35"
 strum = { version = "0.28.0", features = ["derive"] }
-futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
-anyhow = "1.0.100"
-tokio = { version = "1.48.0", features = ["full"] }
-tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
+anyhow = "1.0.105"
+tokio = { version = "1.55.0", features = ["full"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 
 [[example]]
 name = "demo"
