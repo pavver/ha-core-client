@@ -4,7 +4,7 @@ This library is designed with type safety, asynchronicity, and resilience to net
 
 ## Core Components
 
-The crate has two layers. **`Session`** (`src/session.rs`) is a synchronous, sans-IO state machine holding all protocol logic. **`HAClient`** (`src/client.rs`, `src/runner.rs`, `src/connection.rs`, feature `runtime`) is a Tokio transport around it. The sections below describe the behaviour, which lives in `Session`; "the runner" there means the `Session` driven by the `Runner` task. Section 7 describes the split.
+The crate has two layers. **`Session`** (`src/session/`) is a synchronous, sans-IO state machine holding all protocol logic. **`HAClient`** (`src/client/`, `src/runner.rs`, `src/connection.rs`, feature `runtime`) is a Tokio transport around it. The sections below describe the behaviour, which lives in `Session`; "the runner" there means the `Session` driven by the `Runner` task. Section 7 describes the split.
 
 ### 1. Handle/Runner Pattern (Actor Model)
 *   **`HAClient` (Handle, `src/lib.rs`)**: holds an `mpsc::Sender<Command>` and an `Arc<Shared>` (config, shutdown signal, connection-state `watch`). Cloning is cheap. Every method sends a `Command` (`src/subscription.rs`) carrying a `oneshot` responder and awaits it with the request timeout.
