@@ -33,6 +33,8 @@ pub enum Trigger {
     Calendar(CalendarTrigger),
     Tag(TagTrigger),
     Conversation(ConversationTrigger),
+    #[serde(rename = "button.pressed")]
+    ButtonPressed(ButtonPressedTrigger),
 }
 
 macro_rules! into_trigger {
@@ -60,6 +62,7 @@ into_trigger! {
     CalendarTrigger => Calendar,
     TagTrigger => Tag,
     ConversationTrigger => Conversation,
+    ButtonPressedTrigger => ButtonPressed,
 }
 
 macro_rules! trigger_id {
@@ -77,7 +80,7 @@ macro_rules! trigger_id {
 trigger_id! {
     StateTrigger, NumericStateTrigger, SunTrigger, TimeTrigger, TimePatternTrigger, TemplateTrigger,
     ZoneTrigger, EventTrigger, HomeAssistantTrigger, MqttTrigger, WebhookTrigger, CalendarTrigger,
-    TagTrigger, ConversationTrigger,
+    TagTrigger, ConversationTrigger, ButtonPressedTrigger,
 }
 
 /// Home Assistant time periods: `HH:MM:SS` or `HH:MM:SS.ffffff`, optionally negative.
@@ -303,5 +306,27 @@ mod tests {
         assert_eq!(sun(Some(TimeDelta::zero()))["offset"], "00:00:00");
         assert_eq!(sun(Some(TimeDelta::seconds(3661)))["offset"], "01:01:01");
         assert!(sun(None).get("offset").is_none());
+    }
+
+    #[test]
+    fn button_pressed_wire_format() {
+        use crate::target::Target;
+        assert_eq!(
+            wire(ButtonPressedTrigger::new("event.living_room_button")),
+            json!({"trigger": "button.pressed", "target": {"entity_id": ["event.living_room_button"]}})
+        );
+        assert_eq!(
+            wire(
+                ButtonPressedTrigger::new(Target::area("living_room").exclude_entity("event.ignored"))
+                    .press_count(2)
+                    .id("double")
+            ),
+            json!({
+                "trigger": "button.pressed",
+                "target": {"area_id": ["living_room"], "exclude": {"entity_id": ["event.ignored"]}},
+                "options": {"press_count": 2},
+                "id": "double"
+            })
+        );
     }
 }

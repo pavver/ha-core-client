@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::types::*;
 use crate::state::HaState;
+use crate::target::Target;
 
 fn strings<I, S>(items: I) -> Vec<String>
 where
@@ -382,6 +383,27 @@ impl ConversationTrigger {
     /// Adds another sentence.
     pub fn and_command(mut self, command: impl Into<String>) -> Self {
         self.command.push(command.into());
+        self
+    }
+}
+
+impl ButtonPressedOptions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.press_count.is_none()
+    }
+}
+
+impl ButtonPressedTrigger {
+    /// Triggers when a button or event entity matching `target` is pressed
+    /// (Home Assistant 2026.12+).
+    pub fn new(target: impl Into<Target>) -> Self {
+        Self { target: target.into(), options: ButtonPressedOptions::default(), id: None }
+    }
+
+    /// Number of rapid presses required (e.g. `2` for double press, `3` for triple press).
+    /// Omit for Home Assistant's default single press.
+    pub fn press_count(mut self, count: u32) -> Self {
+        self.options.press_count = Some(count);
         self
     }
 }

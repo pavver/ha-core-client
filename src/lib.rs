@@ -52,7 +52,7 @@ pub use config::ClientConfig;
 #[cfg(feature = "runtime")]
 pub use tokio_tungstenite::Connector as TlsConnector;
 pub use error::{Error, HaErrorCode, HaErrorTranslation, Result};
-pub use target::Target;
+pub use target::{Target, TargetExclude};
 pub use events::{BusEvent, Context, ServiceCall, Silence, State, StateChange, SubscriptionStatus, TemplateUpdate, TriggerFired, Update};
 pub use session::{Action, ConnectionState, PendingSubscription, Reply, Session, SessionEvents};
 pub use source::Source;

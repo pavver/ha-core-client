@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::ha_duration;
 use crate::state::HaState;
+use crate::target::Target;
 
 /// What a `to`/`from` option of a [`StateTrigger`] matches.
 #[derive(Debug, Clone, PartialEq)]
@@ -254,6 +255,26 @@ pub struct TagTrigger {
 #[non_exhaustive]
 pub struct ConversationTrigger {
     pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// Options for a [`ButtonPressedTrigger`] (Home Assistant 2026.12+).
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ButtonPressedOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub press_count: Option<u32>,
+}
+
+/// Fires when a targeted button or event entity is pressed (Home Assistant 2026.12+,
+/// `trigger: button.pressed`).
+#[derive(Serialize, Debug, Clone)]
+#[non_exhaustive]
+pub struct ButtonPressedTrigger {
+    pub target: Target,
+    #[serde(skip_serializing_if = "ButtonPressedOptions::is_empty")]
+    pub options: ButtonPressedOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }

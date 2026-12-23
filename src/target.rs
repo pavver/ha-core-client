@@ -1,5 +1,111 @@
 use serde::Serialize;
 
+/// Entities, devices, areas, floors, or labels excluded from a [`Target`]
+/// (Home Assistant 2026.11+). Serializes to Home Assistant's `target.exclude` object;
+/// empty lists are omitted, and nested exclusions are disallowed by the type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct TargetExclude {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entity_id: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub device_id: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub area_id: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub floor_id: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub label_id: Vec<String>,
+}
+
+impl TargetExclude {
+    /// An empty exclusion set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Excludes one entity.
+    pub fn entity(id: impl Into<String>) -> Self {
+        Self::new().and_entity(id)
+    }
+
+    /// Excludes several entities.
+    pub fn entities<I, S>(ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self { entity_id: ids.into_iter().map(Into::into).collect(), ..Self::default() }
+    }
+
+    /// Excludes one device.
+    pub fn device(id: impl Into<String>) -> Self {
+        Self::new().and_device(id)
+    }
+
+    /// Excludes one area.
+    pub fn area(id: impl Into<String>) -> Self {
+        Self::new().and_area(id)
+    }
+
+    /// Excludes one floor.
+    pub fn floor(id: impl Into<String>) -> Self {
+        Self::new().and_floor(id)
+    }
+
+    /// Excludes one label.
+    pub fn label(id: impl Into<String>) -> Self {
+        Self::new().and_label(id)
+    }
+
+    /// Adds an excluded entity.
+    pub fn and_entity(mut self, id: impl Into<String>) -> Self {
+        self.entity_id.push(id.into());
+        self
+    }
+
+    /// Adds an excluded device.
+    pub fn and_device(mut self, id: impl Into<String>) -> Self {
+        self.device_id.push(id.into());
+        self
+    }
+
+    /// Adds an excluded area.
+    pub fn and_area(mut self, id: impl Into<String>) -> Self {
+        self.area_id.push(id.into());
+        self
+    }
+
+    /// Adds an excluded floor.
+    pub fn and_floor(mut self, id: impl Into<String>) -> Self {
+        self.floor_id.push(id.into());
+        self
+    }
+
+    /// Adds an excluded label.
+    pub fn and_label(mut self, id: impl Into<String>) -> Self {
+        self.label_id.push(id.into());
+        self
+    }
+
+    /// `true` if nothing is excluded.
+    pub fn is_empty(&self) -> bool {
+        self.entity_id.is_empty()
+            && self.device_id.is_empty()
+            && self.area_id.is_empty()
+            && self.floor_id.is_empty()
+            && self.label_id.is_empty()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.entity_id.extend(other.entity_id);
+        self.device_id.extend(other.device_id);
+        self.area_id.extend(other.area_id);
+        self.floor_id.extend(other.floor_id);
+        self.label_id.extend(other.label_id);
+    }
+}
+
 /// What a service call acts on. Serializes to Home Assistant's `target` object; empty lists are omitted.
 ///
 /// Anything that converts into a `Target` can be passed to
@@ -24,6 +130,10 @@ pub struct Target {
     pub floor_id: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub label_id: Vec<String>,
+    /// Entities, devices, areas, floors, or labels excluded from this target
+    /// (Home Assistant 2026.11+). Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "TargetExclude::is_empty")]
+    pub exclude: TargetExclude,
 }
 
 impl Target {
@@ -93,6 +203,42 @@ impl Target {
     /// Adds a label.
     pub fn and_label(mut self, id: impl Into<String>) -> Self {
         self.label_id.push(id.into());
+        self
+    }
+
+    /// Merges exclusions into this target (Home Assistant 2026.11+).
+    pub fn exclude(mut self, exclude: TargetExclude) -> Self {
+        self.exclude.extend(exclude);
+        self
+    }
+
+    /// Excludes an entity from this target (Home Assistant 2026.11+).
+    pub fn exclude_entity(mut self, id: impl Into<String>) -> Self {
+        self.exclude.entity_id.push(id.into());
+        self
+    }
+
+    /// Excludes a device from this target (Home Assistant 2026.11+).
+    pub fn exclude_device(mut self, id: impl Into<String>) -> Self {
+        self.exclude.device_id.push(id.into());
+        self
+    }
+
+    /// Excludes an area from this target (Home Assistant 2026.11+).
+    pub fn exclude_area(mut self, id: impl Into<String>) -> Self {
+        self.exclude.area_id.push(id.into());
+        self
+    }
+
+    /// Excludes a floor from this target (Home Assistant 2026.11+).
+    pub fn exclude_floor(mut self, id: impl Into<String>) -> Self {
+        self.exclude.floor_id.push(id.into());
+        self
+    }
+
+    /// Excludes a label from this target (Home Assistant 2026.11+).
+    pub fn exclude_label(mut self, id: impl Into<String>) -> Self {
+        self.exclude.label_id.push(id.into());
         self
     }
 
@@ -201,5 +347,32 @@ mod tests {
         assert_eq!(Target::from(vec!["light.a".to_string(), "light.b".to_string()]), two);
         let slice: &[&str] = &["light.a", "light.b"];
         assert_eq!(Target::from(slice), two);
+    }
+
+    #[test]
+    fn target_exclude_wire_format() {
+        let t = Target::floor("ground_floor")
+            .exclude_area("kitchen")
+            .exclude_label("night_light")
+            .exclude(TargetExclude::entity("light.desk").and_device("d1").and_floor("f2"));
+        assert!(!t.exclude.is_empty());
+        assert_eq!(
+            to_value(t).unwrap(),
+            json!({
+                "floor_id": ["ground_floor"],
+                "exclude": {
+                    "entity_id": ["light.desk"],
+                    "device_id": ["d1"],
+                    "area_id": ["kitchen"],
+                    "floor_id": ["f2"],
+                    "label_id": ["night_light"]
+                }
+            })
+        );
+        assert!(TargetExclude::new().is_empty());
+        assert_eq!(
+            to_value(TargetExclude::entities(["light.a", "light.b"])).unwrap(),
+            json!({"entity_id": ["light.a", "light.b"]})
+        );
     }
 }
