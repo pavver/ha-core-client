@@ -20,6 +20,7 @@ A strongly-typed, ergonomic, and resilient asynchronous Rust client for the Home
 ## Supported Home Assistant versions
 
 Home Assistant **2024.10 or newer**: triggers are sent with the `trigger` key (older versions only accept `platform`).
+API schemas and typed triggers are audited and kept up to date through **Home Assistant 2026.12** (`ha_core_client::HA_API_VERSION`).
 
 ## Quick Start
 

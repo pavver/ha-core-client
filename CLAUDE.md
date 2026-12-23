@@ -42,4 +42,4 @@ Conventions:
 
 ## Docs to keep in sync
 
-`HA_CORE_CLIENT_SKILL.md` is the API reference for AI agents *consuming* this library: update it with any public API change, along with `README.md` and `CHANGELOG.md`. `ARCHITECTURE.md` describes internals. Some docs and comments are in Ukrainian.
+`HA_CORE_CLIENT_SKILL.md` is the API reference for AI agents *consuming* this library: update it with any public API change, along with `README.md` and `CHANGELOG.md`. `ARCHITECTURE.md` describes internals. When auditing or integrating new Home Assistant releases, update `HA_API_VERSION` in `src/lib.rs` (currently `"2026.12"`) along with `README.md` and `HA_CORE_CLIENT_SKILL.md`. Some docs and comments are in Ukrainian.

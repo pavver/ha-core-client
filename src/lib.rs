@@ -46,6 +46,10 @@ mod subscription;
 mod target;
 pub mod triggers;
 
+/// Latest Home Assistant release whose WebSocket API and trigger schemas this crate
+/// has been audited against (minimum supported release is 2024.10).
+pub const HA_API_VERSION: &str = "2026.12";
+
 #[cfg(feature = "runtime")]
 pub use client::{HAClient, WeakClient};
 pub use config::ClientConfig;

@@ -19,7 +19,7 @@ chrono = "0.4"
 serde_json = "1"
 ```
 
-Requires Home Assistant 2024.10+ (triggers use the `trigger` key; raw triggers should too: `json!({"trigger": "mqtt", ...})`).
+Requires Home Assistant 2024.10+ (triggers use the `trigger` key; raw triggers should too: `json!({"trigger": "mqtt", ...})`). API coverage is audited through Home Assistant **2026.12** (`ha_core_client::HA_API_VERSION`).
 
 Features: `native-tls` (default) or `rustls-tls` for `wss://`. For a private CA or self-signed certificate pass a custom connector with `ClientConfig::tls_connector(TlsConnector::NativeTls(..))` (or `Rustls(..)`); `TlsConnector` is a re-export of `tokio_tungstenite::Connector`, and you add `native-tls`/`rustls` as your own dependency to build it.
 

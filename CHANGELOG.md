@@ -8,6 +8,7 @@
 *   Cargo feature `runtime` (default): `HAClient` and everything that needs Tokio's runtime or the network. `--no-default-features` leaves the sans-IO core and the state/event/trigger types; it depends on Tokio only for its `sync` primitives and builds for `wasm32-wasip2`. The TLS features imply `runtime`. `ClientConfig::tls_connector` and `TlsConnector` exist only with `runtime`.
 *   **Target exclusions (Home Assistant 2026.11+):** `TargetExclude` (re-exported at the crate root) and `Target::{exclude, exclude_entity, exclude_device, exclude_area, exclude_floor, exclude_label}` serialize Home Assistant's `target.exclude` selector block without allowing nested exclusions.
 *   **Unified button trigger (Home Assistant 2026.12+):** `ButtonPressedTrigger` / `ButtonPressedOptions` / `Trigger::ButtonPressed` (`trigger: "button.pressed"`, `target`, optional `options.press_count`, and `id`).
+*   `HA_API_VERSION` constant (`"2026.12"`) recording the latest Home Assistant release whose WebSocket API and trigger schemas this crate has been audited against.
 
 ### Changed
 
