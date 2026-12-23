@@ -299,6 +299,8 @@ mod tests {
             wire(offset.map_or(t.clone(), |o| t.offset(o)))
         };
         assert_eq!(sun(Some(TimeDelta::minutes(-30)))["offset"], "-00:30:00");
+        assert_eq!(sun(Some(TimeDelta::milliseconds(-1500)))["offset"], "-00:00:01.500000");
+        assert_eq!(sun(Some(TimeDelta::zero()))["offset"], "00:00:00");
         assert_eq!(sun(Some(TimeDelta::seconds(3661)))["offset"], "01:01:01");
         assert!(sun(None).get("offset").is_none());
     }

@@ -2077,10 +2077,15 @@ async fn get_history_and_state_at_time() {
     .await;
 
     let msg2 = conn.recv_type("history/history_during_period").await;
+    assert_eq!(msg2["start_time"], json!(end - chrono::TimeDelta::minutes(5)));
+    assert_eq!(msg2["significant_changes_only"], json!(true));
     conn.ok(
         &msg2["id"],
         json!({
-            "sensor.temp": [{"s": "21.0", "a": {}, "lu": 1793187550.0}]
+            "sensor.temp": [
+                {"s": "20.5", "a": {}, "lu": 1793187550.0},
+                {"s": "21.0", "a": {}, "lu": 1793187600.0}
+            ]
         }),
     )
     .await;

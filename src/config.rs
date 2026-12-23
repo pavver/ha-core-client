@@ -189,5 +189,7 @@ mod tests {
         #[cfg(feature = "runtime")]
         assert!(s.contains("tls_connector: \"default\""));
         assert!(s.contains("wait_for_connection: 0ns"));
+        assert_eq!(cfg.reconnect_min_delay, Duration::from_secs(1));
+        assert_eq!(cfg.subscription_queue_size(0).subscription_queue_size, 1);
     }
 }

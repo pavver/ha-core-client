@@ -498,9 +498,10 @@ mod tests {
         assert!(within(backoff(&cfg, 1), 1.0));
         assert!(within(backoff(&cfg, 3), 4.0));
         assert!(within(backoff(&cfg, 30), 60.0));
-        // Jittered: repeated delays for the same attempt differ.
-        let delays: std::collections::HashSet<Duration> = (0..20).map(|_| backoff(&cfg, 3)).collect();
+        // Jittered: repeated delays for the same attempt differ and span above 0.85x base.
+        let delays: std::collections::HashSet<Duration> = (0..50).map(|_| backoff(&cfg, 3)).collect();
         assert!(delays.len() > 1);
+        assert!(delays.iter().any(|d| d.as_secs_f64() > 4.0 * 0.85));
     }
 
     #[test]
@@ -513,6 +514,8 @@ mod tests {
         let _ = Instant::now() + cfg.request_timeout;
         let _ = backoff(&cfg, u32::MAX);
         assert_eq!(tick_period(&cfg), Duration::from_secs(1));
+        let short = ClientConfig::new("ws://x", "t").request_timeout(Duration::from_millis(400));
+        assert_eq!(tick_period(&short), Duration::from_millis(100));
     }
 
     #[test]
@@ -531,12 +534,14 @@ mod tests {
     #[test]
     fn coverage_of_held_and_duplicate_changes() {
         let s = |state: &str, lu: f64| State::from_compressed("sensor.x", &json!({"s": state, "lc": lu, "lu": lu})).unwrap();
-        // Same update seen twice.
+        // Same update seen twice (including at exact 1 ms timestamp tolerance).
         assert!(covered(Some(&s("2", 5.0)), Some(&s("2", 5.0)), false));
+        assert!(covered(Some(&s("2", 5.0)), Some(&s("2", 5.001)), false));
         // A newer update with the same state (e.g. attributes changed) is not a duplicate.
         assert!(!covered(Some(&s("2", 5.0)), Some(&s("2", 6.0)), false));
-        // Held events older than the re-read are covered by it; newer ones are not.
+        // Held events older than or within 1 ms of the re-read are covered by it; newer ones are not.
         assert!(covered(Some(&s("3", 5.0)), Some(&s("2", 4.0)), true));
+        assert!(covered(Some(&s("3", 5.0)), Some(&s("2", 5.001)), true));
         assert!(!covered(Some(&s("3", 5.0)), Some(&s("4", 6.0)), true));
         assert!(!covered(None, Some(&s("1", 1.0)), true));
     }
@@ -918,5 +923,69 @@ mod tests {
         host.session.on_disconnected(host.now, "drop2");
         assert!(matches!(inflight_state.poll(), Some(Err(Error::ConnectionLost))));
         assert!(matches!(inflight_unsub.poll(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn boundary_deadlines_and_interrupted_flag_transitions() {
+        let config = ClientConfig::for_session("TOKEN")
+            .connect_timeout(Duration::from_secs(10))
+            .request_timeout(Duration::from_secs(5))
+            .ping_interval(Duration::from_secs(30))
+            .pong_timeout(Duration::from_secs(10))
+            .reconnect_delay(Duration::from_secs(1), Duration::from_secs(1));
+        let mut host = Host { session: Session::new(config), now: Instant::now() };
+
+        // Exact connect timeout boundary (`now == deadline`)
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+        host.advance(Duration::from_secs(10));
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Close));
+        assert_eq!(host.session.connection_state(), ConnectionState::Reconnecting { attempt: 1 });
+
+        // Exact reconnect_at boundary (`now == connect_at`)
+        let wake = host.session.next_wakeup().unwrap();
+        host.now = wake;
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Connect));
+
+        // Offline subscribe starts interrupted; connecting & restoring resets interrupted so a
+        // second disconnect emits Interrupted again; held event older than resync is dropped.
+        let mut pending = host.session.subscribe(host.now, Source::entity("light.a"));
+        let mut events = pending.poll().unwrap().unwrap();
+        assert!(pending.poll().is_none());
+        assert_eq!(events.drain().map(describe).collect::<Vec<_>>(), ["Interrupted"]);
+
+        host.session.on_connected(host.now);
+        host.recv(json!({"type": "auth_required"}));
+        host.sent();
+        host.recv(json!({"type": "auth_ok"}));
+        let sent = host.sent();
+        let resub_id = sent[0]["id"].as_u64().unwrap();
+        host.result(resub_id, Value::Null);
+        let sent = host.sent();
+        let batch_id = sent[0]["id"].as_u64().unwrap();
+        host.result(batch_id, Value::Null);
+        // Send an older live event while held (lu=4.0 < resync lu=10.0)
+        host.recv(json!({"id": resub_id, "type": "event", "event": {
+            "variables": {"trigger": {
+                "entity_id": "light.a",
+                "from_state": {"entity_id": "light.a", "state": "off", "attributes": {}, "last_changed": "1970-01-01T00:00:03Z", "last_updated": "1970-01-01T00:00:03Z"},
+                "to_state": {"entity_id": "light.a", "state": "on", "attributes": {}, "last_changed": "1970-01-01T00:00:04Z", "last_updated": "1970-01-01T00:00:04Z"}
+            }}
+        }}));
+        host.recv(json!({"id": batch_id, "type": "event", "event": compressed_state("light.a", "off", 10.0)}));
+        // Older held event is suppressed by `or_older: true`; only Restored arrives.
+        assert_eq!(events.drain().map(describe).collect::<Vec<_>>(), ["Restored"]);
+
+        // Exact request timeout boundary (`deadline == now`)
+        let mut req = host.session.get_states(host.now);
+        host.sent();
+        host.advance(Duration::from_secs(5));
+        assert!(matches!(req.poll(), Some(Err(Error::Timeout))));
+
+        // Exact pong timeout boundary (`duration_since == pong_timeout`)
+        host.advance(Duration::from_secs(25));
+        assert_eq!(host.sent()[0]["type"], "ping");
+        host.advance(Duration::from_secs(10));
+        assert_eq!(host.session.poll_action(host.now), Some(Action::Close));
+        assert_eq!(events.drain().map(describe).collect::<Vec<_>>(), ["Interrupted"]);
     }
 }

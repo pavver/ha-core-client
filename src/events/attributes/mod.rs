@@ -661,5 +661,9 @@ mod tests {
         assert_eq!(a.icon(), Some("mdi:power"));
         let b: AttributeSet = serde_json::from_value(json!({"brightness": 3})).unwrap();
         assert!(b.as_generic().is_some());
+        let c1: AttributeSet = serde_json::from_value(json!({"hvac_modes": ["heat"]})).unwrap();
+        assert!(c1.as_climate().is_some());
+        let c2: AttributeSet = serde_json::from_value(json!({"current_temperature": 21.0})).unwrap();
+        assert!(c2.as_climate().is_some());
     }
 }

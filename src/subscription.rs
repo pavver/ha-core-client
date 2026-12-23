@@ -73,7 +73,6 @@ impl SubscriptionGuard {
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
         if self.active {
-            self.active = false;
             self.client.unsubscribe_detached(self.subscription.clone());
         }
     }

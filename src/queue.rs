@@ -334,9 +334,33 @@ mod tests {
     async fn closes_after_draining() {
         let (tx, rx) = channel(Subscription { id: 1, client: 0 }, 2, Filter::NONE);
         tx.push(generic(1));
+        assert!(!rx.is_finished());
         drop(tx);
+        assert!(!rx.is_finished());
         assert_eq!(describe(&rx.recv().await.unwrap()), "e1");
+        assert!(rx.is_finished());
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_clamps_to_one_and_tracks_data_len() {
+        let (tx, rx) = channel(Subscription { id: 1, client: 0 }, 0, STATE_CHANGES);
+        // Cancelled state change (a->b then b->a) reports 2 lagged and decrements data_len
+        // so pushing light.b into capacity 1 does not overflow (would be dropped: 3 if data_len stayed 1).
+        tx.push(change("light.a", "a", "b"));
+        tx.push(change("light.a", "b", "a"));
+        tx.push(change("light.b", "off", "on"));
+        assert_eq!(drain(&rx).await, ["Lagged { dropped: 2 }", "light.b:off->on"]);
+
+        // Overflow drops oldest and decrements data_len; closed with lagged is not finished yet.
+        let (tx, rx) = channel(Subscription { id: 1, client: 0 }, 1, Filter::NONE);
+        tx.push(change("light.a", "1", "2"));
+        tx.push(change("light.b", "1", "2"));
+        tx.push(change("light.c", "1", "2"));
+        drop(tx);
+        assert!(!rx.is_finished());
+        assert_eq!(drain(&rx).await, ["Lagged { dropped: 2 }", "light.c:1->2"]);
+        assert!(rx.is_finished());
     }
 
     #[tokio::test]

@@ -78,7 +78,6 @@ impl<T> Stream for EventStream<T> {
 impl<T> Drop for EventStream<T> {
     fn drop(&mut self) {
         if self.active {
-            self.active = false;
             self.client.unsubscribe_detached(self.subscription.clone());
         }
     }
